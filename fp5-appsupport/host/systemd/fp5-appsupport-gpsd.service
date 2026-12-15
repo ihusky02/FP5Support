@@ -1,0 +1,13 @@
+[Unit]
+Description=FP5-AppSupport Sailfish GeoClue Hybris (QTI GNSS) -> Android GPS Bridge
+After=dbus.service geoclue.service network.target
+Wants=dbus.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/fp5-appsupport-gpsd --interval 1.0
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

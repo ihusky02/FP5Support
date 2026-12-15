@@ -1,0 +1,447 @@
+#!/usr/bin/env python3
+"""fp5-appsupport-btd - Sailfish OS Native BlueZ 5 D-Bus + Qualcomm HCI Handoff Bridge.
+
+Uses Sailfish OS's built-in gdbus against org.bluez (/org/bluez/hci0) directly
+(no bluetoothctl required) plus our static ARM64 fp5-bt-hci-proxy for exclusive
+hardware HCI handoff mode.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+RUN_DIR = Path("/run/fp5-appsupport")
+SOCK_PATH = RUN_DIR / "bt.sock"
+HCI_SOCK_PATH = RUN_DIR / "bt-hci.sock"
+STATE_FILE = RUN_DIR / "bt-mode.json"
+HCI_PROXY_BIN = Path("/usr/local/bin/fp5-bt-hci-proxy")
+TCP_HOST = "0.0.0.0"
+TCP_PORT = 29471
+ADAPTER_PATH = "/org/bluez/hci0"
+
+
+def run_cmd(cmd: List[str], timeout: int = 8) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+class BluetoothBridge:
+    def __init__(self) -> None:
+        self.mode = "shared"
+        self.hci_proc: Optional[subprocess.Popen] = None
+        self.lock = threading.Lock()
+        self.subscribers: List[socket.socket] = []
+        self.stop_event = threading.Event()
+
+    def _dbus_get_managed_objects(self) -> str:
+        res = run_cmd(
+            [
+                "gdbus",
+                "call",
+                "--system",
+                "--dest",
+                "org.bluez",
+                "--object-path",
+                "/",
+                "--method",
+                "org.freedesktop.DBus.ObjectManager.GetManagedObjects",
+            ],
+            timeout=5,
+        )
+        return res.stdout if res.returncode == 0 else ""
+
+    def _is_bt_powered(self) -> bool:
+        res = run_cmd(
+            [
+                "gdbus",
+                "call",
+                "--system",
+                "--dest",
+                "org.bluez",
+                "--object-path",
+                ADAPTER_PATH,
+                "--method",
+                "org.freedesktop.DBus.Properties.Get",
+                "org.bluez.Adapter1",
+                "Powered",
+            ],
+            timeout=4,
+        )
+        return res.returncode == 0 and "true" in res.stdout.lower()
+
+    def _set_bt_powered(self, on: bool) -> bool:
+        val = "true" if on else "false"
+        res = run_cmd(
+            [
+                "gdbus",
+                "call",
+                "--system",
+                "--dest",
+                "org.bluez",
+                "--object-path",
+                ADAPTER_PATH,
+                "--method",
+                "org.freedesktop.DBus.Properties.Set",
+                "org.bluez.Adapter1",
+                "Powered",
+                f"<boolean {val}>",
+            ],
+            timeout=4,
+        )
+        return res.returncode == 0
+
+    def _dbus_scan_and_list(self, do_scan: bool = False, seconds: int = 5) -> List[Dict[str, Any]]:
+        if self.mode != "shared":
+            return []
+        try:
+            import dbus  # type: ignore
+
+            bus = dbus.SystemBus()
+            adapter = dbus.Interface(bus.get_object("org.bluez", ADAPTER_PATH), "org.bluez.Adapter1")
+            props = dbus.Interface(bus.get_object("org.bluez", ADAPTER_PATH), "org.freedesktop.DBus.Properties")
+            if do_scan:
+                run_cmd(["connmanctl", "enable", "bluetooth"], timeout=4)
+                try:
+                    props.Set("org.bluez.Adapter1", "Powered", dbus.Boolean(True))
+                except Exception:
+                    pass
+                try:
+                    adapter.StartDiscovery()
+                except Exception:
+                    pass
+                time.sleep(max(2, min(seconds, 15)))
+            om = dbus.Interface(bus.get_object("org.bluez", "/"), "org.freedesktop.DBus.ObjectManager")
+            objs = om.GetManagedObjects()
+            devices: List[Dict[str, Any]] = []
+            for path, ifaces in objs.items():
+                if "org.bluez.Device1" in ifaces:
+                    d = ifaces["org.bluez.Device1"]
+                    addr = str(d.get("Address", ""))
+                    name = str(d.get("Name", d.get("Alias", addr))).strip()
+                    dev: Dict[str, Any] = {
+                        "path": str(path),
+                        "addr": addr,
+                        "name": name or addr,
+                        "paired": bool(d.get("Paired", False)),
+                        "connected": bool(d.get("Connected", False)),
+                        "trusted": bool(d.get("Trusted", False)),
+                    }
+                    if "RSSI" in d:
+                        dev["rssi"] = int(d["RSSI"])
+                    devices.append(dev)
+            if do_scan:
+                try:
+                    adapter.StopDiscovery()
+                except Exception:
+                    pass
+            return devices
+        except Exception:
+            return []
+
+    def _list_bluez_devices(self) -> List[Dict[str, Any]]:
+        return self._dbus_scan_and_list(do_scan=False)
+
+    def probe_hci(self) -> Dict[str, Any]:
+        if HCI_PROXY_BIN.is_file() and os.access(str(HCI_PROXY_BIN), os.X_OK):
+            res = run_cmd([str(HCI_PROXY_BIN), "--probe"], timeout=4)
+            if res.returncode == 0 and res.stdout.strip().startswith("{"):
+                try:
+                    return json.loads(res.stdout.strip())
+                except json.JSONDecodeError:
+                    pass
+        return {
+            "af_bluetooth": False,
+            "vhci": Path("/dev/vhci").exists(),
+            "hwbinder": Path("/dev/hwbinder").exists(),
+            "adapters": [],
+        }
+
+    def snapshot(self) -> Dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "powered": self._is_bt_powered()
+            if self.mode == "shared"
+            else bool(self.hci_proc and self.hci_proc.poll() is None),
+            "hci_sock": str(HCI_SOCK_PATH) if self.mode == "android" else "",
+            "devices": self._list_bluez_devices(),
+            "hci_probe": self.probe_hci(),
+            "ts": time.time(),
+        }
+
+    def _save_state(self) -> None:
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        STATE_FILE.write_text(json.dumps({"mode": self.mode, "ts": time.time()}) + "\n", encoding="utf-8")
+
+    def handoff(self, target: str) -> Dict[str, Any]:
+        with self.lock:
+            if target == "android":
+                if self.mode == "android" and self.hci_proc and self.hci_proc.poll() is None:
+                    return self.snapshot()
+                run_cmd(["systemctl", "start", "bluebinder.service"], timeout=10)
+                run_cmd(["systemctl", "stop", "bluetooth.service"], timeout=10)
+                time.sleep(0.5)
+                if HCI_PROXY_BIN.is_file():
+                    RUN_DIR.mkdir(parents=True, exist_ok=True)
+                    self.hci_proc = subprocess.Popen(
+                        [str(HCI_PROXY_BIN), "--server", "--dev", "0", "--sock", str(HCI_SOCK_PATH)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                    )
+                    time.sleep(0.4)
+                    if self.hci_proc.poll() is None:
+                        self.mode = "android"
+                        self._save_state()
+                    else:
+                        run_cmd(["systemctl", "start", "bluetooth.service"], timeout=10)
+                        self.mode = "shared"
+                else:
+                    run_cmd(["systemctl", "start", "bluetooth.service"], timeout=10)
+                    self.mode = "shared"
+            else:
+                if self.hci_proc and self.hci_proc.poll() is None:
+                    self.hci_proc.terminate()
+                    try:
+                        self.hci_proc.wait(timeout=4)
+                    except subprocess.TimeoutExpired:
+                        self.hci_proc.kill()
+                self.hci_proc = None
+                try:
+                    HCI_SOCK_PATH.unlink()
+                except OSError:
+                    pass
+                run_cmd(["systemctl", "start", "bluebinder.service"], timeout=10)
+                run_cmd(["systemctl", "start", "bluetooth.service"], timeout=10)
+                self.mode = "shared"
+                self._save_state()
+        snap = self.snapshot()
+        self.broadcast(snap)
+        return snap
+
+    def scan(self, seconds: int = 8) -> Dict[str, Any]:
+        if self.mode == "shared":
+            self._dbus_scan_and_list(do_scan=True, seconds=seconds)
+        snap = self.snapshot()
+        self.broadcast(snap)
+        return snap
+
+    def connect_device(self, addr: str, disconnect: bool = False) -> Dict[str, Any]:
+        if self.mode == "shared" and re.match(r"^[0-9A-Fa-f:]{17}$", addr):
+            dev_path = f"{ADAPTER_PATH}/dev_{addr.upper().replace(':', '_')}"
+            method = "org.bluez.Device1.Disconnect" if disconnect else "org.bluez.Device1.Connect"
+            run_cmd(
+                [
+                    "gdbus",
+                    "call",
+                    "--system",
+                    "--dest",
+                    "org.bluez",
+                    "--object-path",
+                    dev_path,
+                    "--method",
+                    method,
+                ],
+                timeout=12,
+            )
+        snap = self.snapshot()
+        self.broadcast(snap)
+        return snap
+
+    def broadcast(self, payload_obj: Dict[str, Any]) -> None:
+        raw = (json.dumps(payload_obj, separators=(",", ":")) + "\n").encode("utf-8")
+        dead: List[socket.socket] = []
+        with self.lock:
+            for c in self.subscribers:
+                try:
+                    c.sendall(raw)
+                except OSError:
+                    dead.append(c)
+            for c in dead:
+                self.subscribers.remove(c)
+                try:
+                    c.close()
+                except OSError:
+                    pass
+
+    def _handle_client(self, conn: socket.socket) -> None:
+        conn.settimeout(30.0)
+        try:
+            f = conn.makefile("r", encoding="utf-8", errors="ignore")
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    req = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                cmd = req.get("cmd", "status")
+                if cmd == "subscribe":
+                    with self.lock:
+                        self.subscribers.append(conn)
+                    last_snap = self.snapshot()
+                    conn.sendall((json.dumps(last_snap, separators=(",", ":")) + "\n").encode("utf-8"))
+                    disp_file = RUN_DIR / "display_state"
+                    while not self.stop_event.is_set():
+                        try:
+                            disp = disp_file.read_text(encoding="utf-8", errors="ignore").strip() if disp_file.is_file() else "on"
+                        except Exception:
+                            disp = "on"
+                        # When screen is OFF, avoid spawning gdbus/hci-probe; send lightweight cached keepalive every 25s
+                        wait_s = 25 if disp == "off" else 10
+                        for _ in range(wait_s):
+                            if self.stop_event.wait(1.0):
+                                return
+                        try:
+                            if disp != "off":
+                                last_snap = self.snapshot()
+                            conn.sendall((json.dumps(last_snap, separators=(",", ":")) + "\n").encode("utf-8"))
+                        except OSError:
+                            break
+                    return
+                elif cmd == "scan":
+                    resp = self.scan(int(req.get("seconds", 8)))
+                elif cmd == "handoff":
+                    resp = self.handoff(str(req.get("target", "sailfish")))
+                elif cmd == "connect":
+                    resp = self.connect_device(str(req.get("addr", "")), disconnect=False)
+                elif cmd == "disconnect":
+                    resp = self.connect_device(str(req.get("addr", "")), disconnect=True)
+                else:
+                    resp = self.snapshot()
+                conn.sendall((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
+        except OSError:
+            pass
+        finally:
+            with self.lock:
+                if conn in self.subscribers:
+                    self.subscribers.remove(conn)
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _accept_loop(self, srv: socket.socket) -> None:
+        srv.settimeout(1.0)
+        while not self.stop_event.is_set():
+            try:
+                conn, _ = srv.accept()
+                threading.Thread(target=self._handle_client, args=(conn,), daemon=True).start()
+            except socket.timeout:
+                continue
+            except OSError:
+                if self.stop_event.is_set():
+                    break
+                time.sleep(0.5)
+        try:
+            srv.close()
+        except OSError:
+            pass
+
+    def run_daemon(self, port: int) -> int:
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(str(RUN_DIR), 0o755)
+        self._save_state()
+
+        tcp_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        tcp_srv.bind((TCP_HOST, port))
+        tcp_srv.listen(8)
+        threading.Thread(target=self._accept_loop, args=(tcp_srv,), daemon=True).start()
+
+        if SOCK_PATH.exists():
+            try:
+                SOCK_PATH.unlink()
+            except OSError:
+                pass
+        unix_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        unix_srv.bind(str(SOCK_PATH))
+        os.chmod(str(SOCK_PATH), 0o666)
+        unix_srv.listen(8)
+        threading.Thread(target=self._accept_loop, args=(unix_srv,), daemon=True).start()
+
+        print(f"[fp5-appsupport-btd] Listening on TCP :{port} and {SOCK_PATH} (mode={self.mode})", flush=True)
+        while not self.stop_event.is_set():
+            self.stop_event.wait(1.0)
+
+        if self.mode == "android":
+            self.handoff("sailfish")
+        return 0
+
+
+def send_rpc(req: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    if not SOCK_PATH.exists():
+        return None
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(20.0)
+        s.connect(str(SOCK_PATH))
+        s.sendall((json.dumps(req) + "\n").encode("utf-8"))
+        data = s.recv(65536).decode("utf-8", errors="ignore").strip()
+        s.close()
+        if data:
+            return json.loads(data.splitlines()[0])
+    except Exception:
+        return None
+    return None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Sailfish OS BlueZ 5 D-Bus / HCI Handoff Bridge Daemon")
+    sub = parser.add_subparsers(dest="action")
+
+    p_d = sub.add_parser("daemon", help="Run Bluetooth bridge daemon")
+    p_d.add_argument("--port", type=int, default=TCP_PORT)
+
+    sub.add_parser("status", help="Show Bluetooth bridge status")
+
+    p_h = sub.add_parser("handoff", help="Switch BT radio ownership between Sailfish and Android HCI")
+    p_h.add_argument("target", choices=["sailfish", "android"])
+
+    p_s = sub.add_parser("scan", help="Scan Bluetooth devices via Sailfish BlueZ 5 D-Bus")
+    p_s.add_argument("--seconds", type=int, default=6)
+
+    args = parser.parse_args()
+    action = args.action or "daemon"
+
+    if action == "daemon":
+        br = BluetoothBridge()
+
+        def _sig(_s: int, _f: Any) -> None:
+            br.stop_event.set()
+
+        signal.signal(signal.SIGINT, _sig)
+        signal.signal(signal.SIGTERM, _sig)
+        return br.run_daemon(getattr(args, "port", TCP_PORT))
+
+    if action == "status":
+        resp = send_rpc({"cmd": "status"}) or BluetoothBridge().snapshot()
+        print(json.dumps(resp, indent=2))
+        return 0
+
+    if action == "handoff":
+        resp = send_rpc({"cmd": "handoff", "target": args.target})
+        if resp is None:
+            resp = BluetoothBridge().handoff(args.target)
+        print(json.dumps(resp, indent=2))
+        return 0
+
+    if action == "scan":
+        resp = send_rpc({"cmd": "scan", "seconds": args.seconds}) or BluetoothBridge().scan(args.seconds)
+        print(json.dumps(resp, indent=2))
+        return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

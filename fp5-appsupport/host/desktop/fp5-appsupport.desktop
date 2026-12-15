@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=FP5 AppSupport
+Name[pl]=FP5 AppSupport (GPS/BT)
+Icon=/usr/share/icons/hicolor/172x172/apps/fp5-appsupport.png
+Exec=/usr/local/bin/fp5-appsupport-launch com.fp5.appsupport.bridge
+Categories=System;Utility;
+Comment=Open-source Android AppSupport Bridge (GPS + Bluetooth) for Fairphone 5
+
+[X-Sailjail]
+Sandboxing=Disabled

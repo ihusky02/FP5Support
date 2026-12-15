@@ -1,0 +1,20 @@
+[Unit]
+Description=FP5-AppSupport Sailfish OS DroidCamSrc -> Android V4L2 Camera Bridge
+After=graphical.target droid-hal-init.service
+Before=waydroid-container.service
+
+[Service]
+Type=simple
+User=defaultuser
+Group=defaultuser
+SupplementaryGroups=camera video
+PermissionsStartOnly=true
+ExecStartPre=/bin/mkdir -p /run/fp5-appsupport/cam
+ExecStartPre=/bin/chown defaultuser:defaultuser /run/fp5-appsupport/cam
+ExecStartPre=/bin/chmod 0755 /run/fp5-appsupport/cam
+ExecStart=/usr/local/bin/fp5-appsupport-camd
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

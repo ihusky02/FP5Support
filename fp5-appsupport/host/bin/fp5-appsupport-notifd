@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+"""fp5-appsupport-notifd - Event-Driven Android -> Sailfish OS Lipstick Notification & App-Sync Bridge.
+
+Primary mode (0% idle CPU): listens on TCP 29472 for instant push JSON events
+from FP5NotificationListener & PackageChangeReceiver inside FP5AppSupportBridge.apk.
+Fallback mode: only if the Android listener has not connected yet and the screen
+is ON, falls back to slow (15s) polling via `waydroid shell`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import pwd
+import re
+import signal
+import socket
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Dict, List, Set, Tuple
+
+IGNORE_PACKAGES = {
+    "android",
+    "com.android.systemui",
+    "com.fp5.appsupport.bridge",
+    "com.android.providers.downloads",
+    "com.android.vending",
+}
+IGNORE_CATEGORIES = {"transport", "service", "progress"}
+IGNORE_CONF_FILE = Path("/etc/fp5-appsupport-notif-ignore.conf")
+
+NOTIF_TCP_HOST = "0.0.0.0"
+NOTIF_TCP_PORT = 29472
+POKE_SOCK_PATH = Path("/run/fp5-appsupport/poke.sock")
+DISPLAY_STATE_FILE = Path("/run/fp5-appsupport/display_state")
+
+DEF_USER = "defaultuser" if Path("/home/defaultuser").is_dir() else "nemo"
+DEF_PW = pwd.getpwnam(DEF_USER)
+DEF_UID = DEF_PW.pw_uid
+DEF_GID = DEF_PW.pw_gid
+DEF_HOME = Path(DEF_PW.pw_dir)
+ICONS_DIR = DEF_HOME / ".local/share/waydroid/data/icons"
+ANDROID_APPS_DIR = DEF_HOME / ".local/share/waydroid/data/app"
+INSTALLER_PACKAGES = {"com.aurora.store", "org.fdroid.fdroid", "com.android.packageinstaller"}
+
+STOP = False
+LISTENER_CONNECTED = threading.Event()
+SEEN_LOCK = threading.Lock()
+SEEN_KEYS: Set[str] = set()
+RECENT_CONTENT: Dict[str, float] = {}
+SYNC_LOCK = threading.Lock()
+LAST_SYNC_TS = 0.0
+ANDROID_WM_LOCK = threading.Lock()
+LAST_CLOSE_TS = 0.0
+
+
+def _is_ignored_pkg(pkg: str) -> bool:
+    if pkg in IGNORE_PACKAGES:
+        return True
+    try:
+        if IGNORE_CONF_FILE.is_file():
+            for line in IGNORE_CONF_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if line and not line.startswith("#") and line == pkg:
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def _on_sig(_s: int, _f: object) -> None:
+    global STOP
+    STOP = True
+
+
+def _display_is_on() -> bool:
+    try:
+        if DISPLAY_STATE_FILE.is_file():
+            return DISPLAY_STATE_FILE.read_text(encoding="utf-8", errors="ignore").strip() != "off"
+    except Exception:
+        pass
+    return True
+
+
+def _user_dbus_env() -> Dict[str, str]:
+    sock = f"/run/user/{DEF_UID}/dbus/user_bus_socket"
+    if not os.path.exists(sock):
+        sock = f"/run/user/{DEF_UID}/bus"
+    return {
+        "HOME": str(DEF_HOME),
+        "USER": DEF_USER,
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "XDG_RUNTIME_DIR": f"/run/user/{DEF_UID}",
+        "DBUS_SESSION_BUS_ADDRESS": f"unix:path={sock}",
+    }
+
+
+def _drop_privs() -> None:
+    os.setgid(DEF_GID)
+    os.setuid(DEF_UID)
+
+
+def _clean(s: str) -> str:
+    return s.replace("'", " ").replace('"', " ").replace("\n", " ").strip()
+
+
+def send_sailfish_notification(app_name: str, summary: str, body: str, pkg: str) -> bool:
+    title = _clean(summary) or _clean(app_name) or pkg
+    text = _clean(body)[:240]
+    icon_file = ICONS_DIR / f"{pkg}.png"
+    icon = str(icon_file) if icon_file.is_file() else "icon-m-notifications"
+    hints = (
+        "{'x-nemo-preview-summary': <'" + title + "'>, "
+        "'x-nemo-preview-body': <'" + text + "'>, "
+        "'x-nemo-feedback': <'chat_exists'>, "
+        "'x-nemo-display-on': <true>, "
+        "'x-nemo-priority': <int32 120>, "
+        "'category': <'x-nemo.messaging.im'>}"
+    )
+    cmd = [
+        "gdbus",
+        "call",
+        "--session",
+        "--dest",
+        "org.freedesktop.Notifications",
+        "--object-path",
+        "/org/freedesktop/Notifications",
+        "--method",
+        "org.freedesktop.Notifications.Notify",
+        _clean(app_name) or "FP5 AppSupport",
+        "0",
+        icon,
+        title,
+        text,
+        "[]",
+        hints,
+        "5000",
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            env=_user_dbus_env(),
+            preexec_fn=_drop_privs if os.geteuid() == 0 else None,
+            capture_output=True,
+            text=True,
+            timeout=6,
+            check=False,
+        )
+        print(f"[fp5-appsupport-notifd] Forwarded {pkg}: {title!r} -> rc={res.returncode}", flush=True)
+        return res.returncode == 0
+    except Exception as exc:
+        print(f"[fp5-appsupport-notifd] Notify error for {pkg}: {exc}", flush=True)
+        return False
+
+
+def trigger_launcher_sync() -> None:
+    global LAST_SYNC_TS
+    with SYNC_LOCK:
+        now = time.time()
+        if now - LAST_SYNC_TS < 3.0:
+            return
+        LAST_SYNC_TS = now
+    try:
+        subprocess.run(
+            ["/usr/local/bin/fp5-appsupport-launcher-sync"],
+            env=_user_dbus_env(),
+            preexec_fn=_drop_privs if os.geteuid() == 0 else None,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        print("[fp5-appsupport-notifd] Synced native Sailfish app icons on package event.", flush=True)
+    except Exception:
+        pass
+
+
+def handle_push_event(raw_line: str) -> None:
+    try:
+        obj = json.loads(raw_line)
+    except Exception:
+        return
+    etype = obj.get("type", "")
+    if etype == "hello":
+        if not LISTENER_CONNECTED.is_set():
+            LISTENER_CONNECTED.set()
+            print("[fp5-appsupport-notifd] Event-driven Android NotificationListener connected (polling disabled).", flush=True)
+        return
+    if etype == "pkg_changed":
+        LISTENER_CONNECTED.set()
+        threading.Thread(target=trigger_launcher_sync, daemon=True).start()
+        return
+    if etype == "notif":
+        LISTENER_CONNECTED.set()
+        pkg = str(obj.get("pkg", "")).strip()
+        if not pkg or _is_ignored_pkg(pkg):
+            return
+        cat = str(obj.get("category", "")).strip().lower()
+        if cat in IGNORE_CATEGORIES:
+            return
+        title = str(obj.get("title", "")).strip()
+        text = str(obj.get("text", "")).strip()
+        app_label = str(obj.get("app", "")).strip() or pkg.split(".")[-1].capitalize()
+        post_time = obj.get("postTime", "")
+        dedup_key = hashlib.sha1(f"{pkg}|{title}|{text}|{post_time}".encode("utf-8")).hexdigest()
+        content_key = hashlib.sha1(f"{pkg}|{title}|{text}".encode("utf-8")).hexdigest()
+        now = time.time()
+        with SEEN_LOCK:
+            if dedup_key in SEEN_KEYS:
+                return
+            last_t = RECENT_CONTENT.get(content_key, 0.0)
+            if now - last_t < 60.0:
+                return
+            SEEN_KEYS.add(dedup_key)
+            RECENT_CONTENT[content_key] = now
+            if len(SEEN_KEYS) > 400:
+                SEEN_KEYS.clear()
+                SEEN_KEYS.add(dedup_key)
+            if len(RECENT_CONTENT) > 400:
+                RECENT_CONTENT.clear()
+                RECENT_CONTENT[content_key] = now
+        send_sailfish_notification(app_label, title, text, pkg)
+        if pkg in INSTALLER_PACKAGES:
+            threading.Thread(target=trigger_launcher_sync, daemon=True).start()
+
+
+def _poke_surfaceflinger() -> None:
+    try:
+        subprocess.run(
+            ["waydroid", "shell", "--", "service", "call", "SurfaceFlinger", "1006"],
+            capture_output=True,
+            timeout=3,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def _prepare_android_launch(pkg: str) -> bytes:
+    """Prepare Android task stack before launching pkg:
+    - Returns b'locked\\n' if Android Keyguard (PIN/pattern lockscreen) is currently showing.
+    - Otherwise, if a different Android app is currently focused, moves it cleanly to background
+      via HOME so it never flashes behind the requested app or pops up when pressing Back.
+    """
+    safe_pkg = re.sub(r"[^a-zA-Z0-9._]", "", pkg or "")
+    script = (
+        'dw="$(dumpsys window 2>/dev/null | grep -E "isKeyguardShowing=|mDreamingLockscreen=|mCurrentFocus=|mFocusedApp=")"; '
+        'if printf "%s" "$dw" | grep -qE "isKeyguardShowing=true|mDreamingLockscreen=true|mCurrentFocus=.*NotificationShade"; then '
+        '  echo LOCKED; exit 0; '
+        'fi; '
+        f'if [ -n "{safe_pkg}" ] && ! printf "%s" "$dw" | grep -qE "mFocusedApp=.*({safe_pkg}|com\\.android\\.launcher3)"; then '
+        '  am start -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null 2>&1 || true; '
+        'fi; '
+        'echo READY'
+    )
+    with ANDROID_WM_LOCK:
+        try:
+            res = subprocess.run(
+                ["waydroid", "shell", "--", "sh", "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                check=False,
+            )
+            if "LOCKED" in (res.stdout or ""):
+                return b"locked\n"
+        except Exception:
+            pass
+    return b"ready\n"
+
+
+def _close_android_app() -> None:
+    """Triggered by Lipstick qt_extended_surface::close when the user closes the Android app card.
+
+    1. Captures the active/focused Android app plus any user app actively playing media audio.
+    2. Immediately sets waydroid.active_apps=none and pokes SurfaceFlinger so hwcomposer destroys
+       its Wayland surface and Lipstick finishes closing the card smoothly.
+    3. Dispatches media stop, moves Android to Home, and runs Android 13 `cmd activity stop-app`
+       on the closed/playing user app(s) — stopping all activities, services, video, and music
+       playback WITHOUT setting FLAG_STOPPED (so FCM push notifications like WhatsApp still work).
+    """
+    global LAST_CLOSE_TS
+    with ANDROID_WM_LOCK:
+        now = time.time()
+        if now - LAST_CLOSE_TS < 0.4:
+            return
+        LAST_CLOSE_TS = now
+
+        script = r'''
+active_prop="$(getprop waydroid.active_apps 2>/dev/null | tr -d '\r\n')"
+dw="$(dumpsys window 2>/dev/null | grep -E 'mFocusedApp=|mCurrentFocus=')"
+focused_pkg="$(printf '%s\n' "$dw" | sed -n 's/.* u0 \([a-zA-Z0-9._]*\)\/.*/\1/p' | head -n 1)"
+
+playing_pids="$(dumpsys audio 2>/dev/null | grep 'AudioPlaybackConfiguration' | grep 'state:started' | grep -E 'usage=USAGE_(MEDIA|GAME|UNKNOWN)' | sed -n 's/.*u\/pid:[0-9]*\/\([0-9]*\).*/\1/p')"
+playing_pkgs=""
+for pid in $playing_pids; do
+  if [ -r "/proc/$pid/cmdline" ]; then
+    pname="$(tr '\0' '\n' < "/proc/$pid/cmdline" | head -n 1 | cut -d: -f1)"
+    [ -n "$pname" ] && playing_pkgs="$playing_pkgs $pname"
+  fi
+done
+
+ms_pkgs="$(dumpsys media_session 2>/dev/null | awk '
+  /package=/ { sub(/.*package=/, ""); sub(/[^a-zA-Z0-9._].*/, ""); pkg=$0 }
+  /state=PlaybackState \{state=(3|6),/ { if (pkg != "") print pkg }
+')"
+
+setprop waydroid.active_apps none
+service call SurfaceFlinger 1006 >/dev/null 2>&1 || true
+
+cmd media_session dispatch stop >/dev/null 2>&1 || true
+am start -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null 2>&1 || true
+
+is_protected() {
+  case "$1" in
+    ""|none|Waydroid|android|com.android.systemui|com.android.launcher3|com.fp5.appsupport.bridge|com.google.android.gms|com.android.settings|com.android.phone|com.android.providers.*)
+      return 0 ;;
+    *)
+      return 1 ;;
+  esac
+}
+
+seen=" "
+for pkg in "$active_prop" "$focused_pkg" $playing_pkgs $ms_pkgs; do
+  pkg="$(printf '%s' "$pkg" | tr -cd 'a-zA-Z0-9._')"
+  if is_protected "$pkg"; then
+    continue
+  fi
+  case "$seen" in
+    *" $pkg "*) continue ;;
+  esac
+  seen="$seen$pkg "
+  cmd activity stop-app "$pkg" >/dev/null 2>&1 || true
+done
+
+service call SurfaceFlinger 1006 >/dev/null 2>&1 || true
+echo "STOPPED:$seen"
+'''
+        try:
+            res = subprocess.run(
+                ["waydroid", "shell", "--", "sh", "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=6,
+                check=False,
+            )
+            out = (res.stdout or "").strip()
+            print(f"[fp5-appsupport-notifd] Lipstick window closed -> {out or 'done'}", flush=True)
+        except Exception as exc:
+            print(f"[fp5-appsupport-notifd] CLOSE_APP error: {exc}", flush=True)
+
+
+def _poke_server_loop() -> None:
+    POKE_SOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        POKE_SOCK_PATH.unlink()
+    except FileNotFoundError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(POKE_SOCK_PATH))
+    os.chmod(str(POKE_SOCK_PATH), 0o666)
+    srv.listen(8)
+    srv.settimeout(1.0)
+    while not STOP:
+        try:
+            conn, _ = srv.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            if STOP:
+                break
+            time.sleep(0.2)
+            continue
+        try:
+            req = ""
+            try:
+                conn.settimeout(0.06)
+                raw = conn.recv(256)
+                if raw:
+                    req = raw.decode("utf-8", errors="ignore").strip()
+            except socket.timeout:
+                req = ""
+            if req.startswith("PREPARE"):
+                parts = req.split(None, 1)
+                pkg = parts[1].strip() if len(parts) > 1 else ""
+                reply = _prepare_android_launch(pkg)
+                conn.sendall(reply)
+            elif req.startswith("CLOSE_APP"):
+                threading.Thread(target=_close_android_app, daemon=True).start()
+                try:
+                    conn.sendall(b"ok\n")
+                except OSError:
+                    pass
+            else:
+                _poke_surfaceflinger()
+                conn.sendall(b"ok\n")
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+    try:
+        srv.close()
+        POKE_SOCK_PATH.unlink()
+    except OSError:
+        pass
+
+
+def _apps_dir_signature() -> Tuple[float, int]:
+    try:
+        st = ANDROID_APPS_DIR.stat()
+        entries = len(os.listdir(ANDROID_APPS_DIR))
+        return (st.st_mtime, entries)
+    except OSError:
+        return (0.0, 0)
+
+
+def _tcp_server_loop() -> None:
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((NOTIF_TCP_HOST, NOTIF_TCP_PORT))
+    srv.listen(16)
+    srv.settimeout(1.0)
+    print(f"[fp5-appsupport-notifd] Listening for event-driven Android notifications on TCP :{NOTIF_TCP_PORT}", flush=True)
+    while not STOP:
+        try:
+            conn, _ = srv.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            if STOP:
+                break
+            time.sleep(0.5)
+            continue
+        try:
+            conn.settimeout(2.0)
+            data = b""
+            while len(data) < 16384:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+                if b"\n" in data:
+                    break
+            for line in data.decode("utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if line.startswith("{"):
+                    handle_push_event(line)
+        except Exception:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+    try:
+        srv.close()
+    except OSError:
+        pass
+
+
+def parse_dumpsys_notifications(raw: str) -> List[Tuple[str, str, str]]:
+    results: List[Tuple[str, str, str]] = []
+    blocks = re.split(r"NotificationRecord\(", raw)
+    for blk in blocks[1:]:
+        pm = re.search(r"pkg=([a-zA-Z0-9._]+)", blk)
+        if not pm:
+            continue
+        pkg = pm.group(1)
+        if _is_ignored_pkg(pkg):
+            continue
+        if (
+            "isOngoing=true" in blk
+            or "FLAG_ONGOING_EVENT" in blk
+            or "category=transport" in blk
+            or "category=service" in blk
+            or "category=progress" in blk
+            or "android.mediaSession" in blk
+            or "MediaStyle" in blk
+            or "PlaybackNotificationsGroup" in blk
+        ):
+            continue
+        tm = re.search(r"android\.title=String\s*\(([^)]*)\)", blk)
+        xm = re.search(r"android\.text=String\s*\(([^)]*)\)", blk)
+        title = tm.group(1).strip() if tm else ""
+        body = xm.group(1).strip() if xm else ""
+        if title or body:
+            results.append((pkg, title, body))
+    return results
+
+
+def fetch_android_notifications() -> List[Tuple[str, str, str]]:
+    try:
+        res = subprocess.run(
+            ["waydroid", "shell", "--", "dumpsys", "notification", "--noredact"],
+            capture_output=True,
+            text=True,
+            timeout=6,
+            check=False,
+        )
+        if res.returncode == 0 and "NotificationRecord(" in res.stdout:
+            return parse_dumpsys_notifications(res.stdout)
+    except Exception:
+        pass
+    return []
+
+
+def main() -> int:
+    signal.signal(signal.SIGINT, _on_sig)
+    signal.signal(signal.SIGTERM, _on_sig)
+
+    srv_thread = threading.Thread(target=_tcp_server_loop, daemon=True)
+    srv_thread.start()
+    poke_thread = threading.Thread(target=_poke_server_loop, daemon=True)
+    poke_thread.start()
+
+    print("[fp5-appsupport-notifd] Started Sailfish OS Lipstick notification & app-sync bridge.", flush=True)
+    # Wait briefly for Android listener to say hello on startup
+    for _ in range(10):
+        if STOP or LISTENER_CONNECTED.is_set():
+            break
+        time.sleep(1.0)
+
+    last_apps_sig = _apps_dir_signature()
+    threading.Thread(target=trigger_launcher_sync, daemon=True).start()
+
+    while not STOP:
+        # Lightweight 0%-CPU check of Android /data/app mtime/count for newly installed/removed apps
+        cur_sig = _apps_dir_signature()
+        if cur_sig != last_apps_sig and cur_sig[1] > 0:
+            last_apps_sig = cur_sig
+            threading.Thread(target=trigger_launcher_sync, daemon=True).start()
+
+        # Once event-driven NotificationListener is connected, idle at 0% CPU!
+        if LISTENER_CONNECTED.is_set():
+            time.sleep(2.0)
+            continue
+
+        # Fallback polling ONLY when listener isn't connected AND display is ON (15s cadence)
+        if _display_is_on():
+            notifs = fetch_android_notifications()
+            for pkg, title, body in notifs:
+                key = hashlib.sha1(f"{pkg}|{title}|{body}".encode("utf-8")).hexdigest()
+                with SEEN_LOCK:
+                    if key in SEEN_KEYS:
+                        continue
+                    SEEN_KEYS.add(key)
+                    if len(SEEN_KEYS) > 400:
+                        SEEN_KEYS.clear()
+                        SEEN_KEYS.add(key)
+                app_label = pkg.split(".")[-1].capitalize()
+                send_sailfish_notification(app_label, title, body, pkg)
+
+        for _ in range(15):
+            if STOP or LISTENER_CONNECTED.is_set():
+                break
+            time.sleep(1.0)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

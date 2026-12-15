@@ -1,0 +1,13 @@
+[Unit]
+Description=FP5-AppSupport Sailfish MCE Power, Cgroup & CPU Governor for Android Container
+After=dbus.service mce.service waydroid-container.service
+Wants=mce.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/fp5-appsupport-powerd
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

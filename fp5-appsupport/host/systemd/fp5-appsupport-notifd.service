@@ -1,0 +1,13 @@
+[Unit]
+Description=FP5-AppSupport Sailfish OS Lipstick Notification & Native Icon Sync Bridge
+After=waydroid-container.service
+Wants=waydroid-container.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/fp5-appsupport-notifd
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

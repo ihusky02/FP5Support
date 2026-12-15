@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Android (FP5 AppSupport)
+NoDisplay=true
+Exec=waydroid show-full-ui
+Icon=fp5-appsupport
+
+[X-Sailjail]
+Sandboxing=Disabled

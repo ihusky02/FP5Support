@@ -1,0 +1,20 @@
+service vendor.graphics.allocator-4-0 /vendor/bin/hw/android.hardware.graphics.allocator@4.0-service.minigbm_gbm_mesa
+    interface android.hardware.graphics.allocator@4.0::IAllocator default
+    class hal animation
+    user system
+    group graphics drmrpc
+    capabilities SYS_NICE
+    setenv MESA_LOADER_DRIVER_OVERRIDE kms_swrast
+    setenv GALLIUM_DRIVER llvmpipe
+    setenv GBM_ALWAYS_SOFTWARE 1
+    setenv LD_PRELOAD /vendor/lib64/libfp5_gralloc_yuv.so
+    onrestart restart surfaceflinger
+    task_profiles ServiceCapacityLow
+    disabled
+
+on early-init && property:ro.hardware.gralloc=minigbm_gbm_mesa
+    mount none /vendor/etc/vintf/manifest.disabled/gbm_mesa.allocator@4.0.xml /vendor/etc/vintf/manifest/gbm_mesa.allocator@4.0.xml ro bind
+    mount none /vendor/etc/vintf/manifest.disabled/gbm_mesa.mapper@4.0.xml /vendor/etc/vintf/manifest/gbm_mesa.mapper@4.0.xml ro bind
+    mount none /vendor/etc/vintf/manifest.disabled/empty_vintf.xml /vendor/etc/vintf/manifest/gralloc1.xml ro bind
+    stop vendor.gralloc-2-0
+    enable vendor.graphics.allocator-4-0

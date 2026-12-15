@@ -1,0 +1,680 @@
+#!/bin/sh
+# fp5-appsupport - Otwarty zamiennik w stylu Jolla AppSupport dla Fairphone 5 na Sailfish OS 5 (BusyBox sh)
+set -eu
+
+BRIDGE_APK="/opt/fp5-appsupport/android/FP5AppSupportBridge.apk"
+BRIDGE_PKG="com.fp5.appsupport.bridge"
+LXC_NODES_FILE="/var/lib/waydroid/lxc/waydroid/config_nodes"
+DEF_USER="defaultuser"
+DEF_HOME="/home/${DEF_USER}"
+if [ ! -d "$DEF_HOME" ] && [ -d "/home/nemo" ]; then
+    DEF_USER="nemo"
+    DEF_HOME="/home/nemo"
+fi
+
+log()  { printf "\033[1;34m[FP5-AppSupport]\033[0m %s\n" "$*"; }
+ok()   { printf "\033[1;32m[      OK      ]\033[0m %s\n" "$*"; }
+warn() { printf "\033[1;33m[    UWAGA     ]\033[0m %s\n" "$*"; }
+err()  { printf "\033[1;31m[     BLAD     ]\033[0m %s\n" "$*" >&2; }
+
+need_root() {
+    if [ "$(id -u)" -ne 0 ]; then
+        err "Ta komenda wymaga uprawnien roota. Uruchom: devel-su $0 $*"
+        exit 1
+    fi
+}
+
+ensure_binder_nodes() {
+    # Fairphone 5 kernel exposes puddlejumper nodes under /dev/binderfs/
+    for node in puddlejumper vndpuddlejumper hwpuddlejumper; do
+        if [ -e "/dev/binderfs/${node}" ]; then
+            chmod 0666 "/dev/binderfs/${node}" 2>/dev/null || true
+            if [ ! -e "/dev/${node}" ]; then
+                ln -sf "/dev/binderfs/${node}" "/dev/${node}"
+            fi
+        fi
+    done
+
+    mkdir -p /etc/tmpfiles.d /etc/gbinder.d
+    cat > /etc/tmpfiles.d/fp5-appsupport-binder.conf <<'EOF'
+L /dev/puddlejumper - - - - /dev/binderfs/puddlejumper
+L /dev/vndpuddlejumper - - - - /dev/binderfs/vndpuddlejumper
+L /dev/hwpuddlejumper - - - - /dev/binderfs/hwpuddlejumper
+z /dev/binderfs/puddlejumper 0666 root root -
+z /dev/binderfs/vndpuddlejumper 0666 root root -
+z /dev/binderfs/hwpuddlejumper 0666 root root -
+EOF
+
+    if [ ! -f /etc/gbinder.d/anbox.conf ]; then
+        cat > /etc/gbinder.d/anbox.conf <<'EOF'
+[Protocol]
+/dev/puddlejumper = aidl3
+/dev/vndpuddlejumper = aidl3
+/dev/hwpuddlejumper = hidl
+
+[ServiceManager]
+/dev/puddlejumper = aidl3
+/dev/vndpuddlejumper = aidl3
+/dev/hwpuddlejumper = hidl
+EOF
+    fi
+}
+
+fix_dnsmasq_conflict() {
+    if [ -f /etc/dnsmasq.conf ] && grep -qE '^#[[:space:]]*bind-interfaces' /etc/dnsmasq.conf; then
+        sed -i 's/^#[[:space:]]*bind-interfaces/bind-interfaces/' /etc/dnsmasq.conf
+    fi
+    # Systemowy dnsmasq.service nie jest potrzebny (host uzywa ConnMan, a Waydroid uruchamia wlasny dnsmasq na waydroid0),
+    # a na Sailfish OS potrafi wpasc w petle 100% CPU na 127.0.0.1:53.
+    if systemctl is-active dnsmasq.service >/dev/null 2>&1 || systemctl is-enabled dnsmasq.service >/dev/null 2>&1; then
+        systemctl disable --now dnsmasq.service 2>/dev/null || true
+        ok "Wylaczono zbedny systemowy dnsmasq.service (Waydroid korzysta z wlasnej instancji na waydroid0)."
+    fi
+}
+
+fix_connman_waydroid_blacklist() {
+    connman_changed=0
+    for f in /etc/connman/main-custom.conf /etc/connman/main.conf; do
+        if [ -f "$f" ] && ! grep -qE '^NetworkInterfaceBlacklist.*waydroid0' "$f"; then
+            sed -i 's/^NetworkInterfaceBlacklist = \(.*\)/NetworkInterfaceBlacklist = \1,waydroid0,veth/' "$f"
+            connman_changed=1
+        fi
+    done
+
+    mkdir -p /etc/systemd/system/waydroid-container.service.d
+    cat > /etc/systemd/system/waydroid-container.service.d/10-after-connman.conf <<'EOF'
+[Unit]
+After=connman.service network-online.target
+EOF
+
+    if [ "$connman_changed" -eq 1 ]; then
+        systemctl daemon-reload 2>/dev/null || true
+        systemctl restart connman 2>/dev/null || true
+        ok "Dodano waydroid0,veth do NetworkInterfaceBlacklist w ConnMan (zapobiega przejmowaniu trasy domyslnej)."
+    fi
+}
+
+configure_lxc_hardware_mounts() {
+    ensure_binder_nodes
+    fix_connman_waydroid_blacklist
+    mkdir -p /run/fp5-appsupport "${DEF_HOME}/android_storage"
+    chown "${DEF_USER}:${DEF_USER}" "${DEF_HOME}/android_storage" 2>/dev/null || true
+
+    # Usun przestarzala jednostke user-mode notifd (notifd wymaga roota dla waydroid shell)
+    rm -f /etc/systemd/user/fp5-appsupport-notifd.service 2>/dev/null || true
+
+    # Ukryj surowa ikone Waydroid z siatki aplikacji Lipstick, ale zachowaj ukryte pliki
+    # Waydroid.desktop i android.hardware.graphics.composer@2.1-service.desktop (NoDisplay=true),
+    # aby Lipstick poprawnie mapowal okno Wayland (desktop_file_hint=Waydroid.desktop) bez czarnego ekranu.
+    if [ -f /usr/share/applications/waydroid.desktop ]; then
+        mkdir -p /opt/fp5-appsupport
+        mv -f /usr/share/applications/waydroid.desktop /opt/fp5-appsupport/waydroid.desktop.disabled
+    fi
+    rm -f "${DEF_HOME}/.local/share/applications/waydroid.desktop" 2>/dev/null || true
+    for dfile in /usr/share/applications/Waydroid.desktop /usr/share/applications/android.hardware.graphics.composer@2.1-service.desktop; do
+        if [ ! -f "$dfile" ]; then
+            cat > "$dfile" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Android (FP5 AppSupport)
+NoDisplay=true
+Exec=waydroid show-full-ui
+Icon=fp5-appsupport
+
+[X-Sailjail]
+Sandboxing=Disabled
+EOF
+            chmod 0644 "$dfile"
+        fi
+    done
+
+    # Zawsze wymus binderfs puddlejumper w waydroid.cfg (waydroid init -f potrafi nadpisac na hostowy /dev/binder)
+    if [ -f /var/lib/waydroid/waydroid.cfg ]; then
+        target_egl="mesa"
+        if [ ! -f /etc/fp5-appsupport-software-gpu ] && [ -f /opt/fp5-appsupport/gpu/vulkan.adreno.so ] && [ -f /opt/fp5-appsupport/gpu/libfp5_hwc_mesa.so ]; then
+            target_egl="angle"
+        fi
+        sed -i -e "s/^binder = .*/binder = puddlejumper/" \
+               -e "s/^vndbinder = .*/vndbinder = vndpuddlejumper/" \
+               -e "s/^hwbinder = .*/hwbinder = hwpuddlejumper/" \
+               -e "s/^binder_protocol = .*/binder_protocol = aidl3/" \
+               -e "s/^service_manager_protocol = .*/service_manager_protocol = aidl4/" \
+               -e "s/^ro\.hardware\.gralloc = .*/ro.hardware.gralloc = minigbm_gbm_mesa/" \
+               -e "s/^ro\.hardware\.egl = .*/ro.hardware.egl = ${target_egl}/" \
+               /var/lib/waydroid/waydroid.cfg
+    fi
+
+    if [ -f "$LXC_NODES_FILE" ]; then
+        sed -i -e "s|/dev/binder dev/binder|/dev/puddlejumper dev/binder|g" \
+               -e "s|/dev/vndbinder dev/vndbinder|/dev/vndpuddlejumper dev/vndbinder|g" \
+               -e "s|/dev/hwbinder dev/hwbinder|/dev/hwpuddlejumper dev/hwbinder|g" \
+               -e "s|/dev/puddlejumper dev/puddlejumper|/dev/puddlejumper dev/binder|g" \
+               -e "s|/dev/vndpuddlejumper dev/vndpuddlejumper|/dev/vndpuddlejumper dev/vndbinder|g" \
+               -e "s|/dev/hwpuddlejumper dev/hwpuddlejumper|/dev/hwpuddlejumper dev/hwbinder|g" \
+               "$LXC_NODES_FILE"
+        if ! grep -q "fp5-appsupport" "$LXC_NODES_FILE" 2>/dev/null; then
+            cat >> "$LXC_NODES_FILE" <<EOF
+
+# FP5-AppSupport hardware bridge sockets (GPS + Bluetooth HCI)
+lxc.mount.entry = /run/fp5-appsupport run/fp5-appsupport none bind,create=dir,optional 0 0
+EOF
+            ok "Dodano mapowanie LXC dla mostkow GPS/BT (/run/fp5-appsupport)."
+        fi
+
+        # Usun stare wpisane bezposrednio do config_nodes
+        sed -i '/data\/media\/0\//d' "$LXC_NODES_FILE" 2>/dev/null || true
+
+        # Wspoldzielenie natywnych katalogow uzytkownika Sailfish OS z Android /storage/emulated/0:
+        # Android 13 FUSE robi non-recursive bind z /data/media, wiec montujemy katalogi Androida
+        # na katalogi Sailfish OS (dziala w 100% dwukierunkowo nawet gdy kontener jest zatrzymany)
+        usermod -aG 1023 "$DEF_USER" 2>/dev/null || true
+        for pair in "Downloads:Download" "Pictures:Pictures" "Documents:Documents" "Music:Music" "Videos:Movies"; do
+            hdir="${DEF_HOME}/${pair%%:*}"
+            mdir="${DEF_HOME}/.local/share/waydroid/data/media/0/${pair##*:}"
+            # Jesli wczesniej byl odwrotny mount na mdir, odmontuj go
+            if mountpoint -q "$mdir" 2>/dev/null; then
+                umount -l "$mdir" 2>/dev/null || true
+            fi
+            mkdir -p "$hdir" "$mdir"
+            chown "${DEF_USER}:1023" "$mdir" 2>/dev/null || true
+            chmod 2775 "$mdir" 2>/dev/null || true
+            if ! mountpoint -q "$hdir" 2>/dev/null; then
+                mount --bind "$mdir" "$hdir" 2>/dev/null || true
+            fi
+        done
+    fi
+
+    # Symlink ~/android_storage -> Android /sdcard (bez montowania na read-only rootfs)
+    if [ -d "${DEF_HOME}/.local/share/waydroid/data/media/0" ]; then
+        rmdir "${DEF_HOME}/android_storage" 2>/dev/null || true
+        if [ ! -e "${DEF_HOME}/android_storage" ] || [ -L "${DEF_HOME}/android_storage" ]; then
+            ln -sfn "${DEF_HOME}/.local/share/waydroid/data/media/0" "${DEF_HOME}/android_storage"
+        fi
+    fi
+
+    # Latka dla Fairphone 5 (host Android 14 vs kontener Android 13 MAINLINE):
+    # 1) nie nadpisuj /vendor/lib64/egl kontenera hostowymi bibliotekami Adreno z Androida 14
+    # 2) respektuj ro.sf.lcd_density ustawione w waydroid_base.prop (dla skalowania 720x1588 @ 280 DPI)
+    if [ -f /usr/lib/waydroid/tools/helpers/images.py ]; then
+        python3 - <<'PY'
+p = "/usr/lib/waydroid/tools/helpers/images.py"
+txt = open(p).read()
+changed = False
+old1 = '    for egl_path in ["/vendor/lib/egl", "/vendor/lib64/egl"]:\n        if os.path.isdir(egl_path):'
+new1 = '    for egl_path in ["/vendor/lib/egl", "/vendor/lib64/egl"]:\n        if cfg["waydroid"].get("vendor_type") != "MAINLINE" and os.path.isdir(egl_path):'
+if old1 in txt:
+    txt = txt.replace(old1, new1, 1)
+    changed = True
+old2 = '    if dpi != "0":\n        props.append("ro.sf.lcd_density=" + dpi)'
+new2 = '    if dpi != "0" and not any(x.startswith("ro.sf.lcd_density=") for x in props):\n        props.append("ro.sf.lcd_density=" + dpi)'
+if old2 in txt:
+    txt = txt.replace(old2, new2, 1)
+    changed = True
+if changed:
+    open(p, "w").write(txt)
+PY
+    fi
+
+    mkdir -p /var/lib/waydroid/overlay/vendor/lib/hw /var/lib/waydroid/overlay/vendor/lib64/hw /var/lib/waydroid/overlay/vendor/etc/init /var/lib/waydroid/overlay/system/app/NfcNci
+
+    # Alokator buforow Gralloc4 musi alokowac liniowe dma-buf (stride == map_stride)
+    # oraz poprawne 3-plaszczyznowe YV12 i 64B wyrownanie NV12 pod Adreno 643L Turnip
+    alloc_preload=""
+    if [ -f /opt/fp5-appsupport/gpu/libfp5_gralloc_yuv.so ]; then
+        cp -a /opt/fp5-appsupport/gpu/libfp5_gralloc_yuv.so /var/lib/waydroid/overlay/vendor/lib64/libfp5_gralloc_yuv.so
+        chmod 0644 /var/lib/waydroid/overlay/vendor/lib64/libfp5_gralloc_yuv.so
+        alloc_preload="    setenv LD_PRELOAD /vendor/lib64/libfp5_gralloc_yuv.so"
+    else
+        rm -f /var/lib/waydroid/overlay/vendor/lib64/libfp5_gralloc_yuv.so
+    fi
+    # Wygeneruj lokalnie poprawione mapper4 (naprawa zamienionych plaszczyzn CB/CR dla YVU420) z vendor.img uzytkownika
+    if [ -f /var/lib/waydroid/images/vendor.img ] && { [ ! -f /opt/fp5-appsupport/gpu/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.64.so ] || [ ! -f /opt/fp5-appsupport/gpu/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.32.so ]; }; then
+        _vmnt="$(mktemp -d /tmp/fp5-vendor.XXXXXX 2>/dev/null || echo /tmp/fp5-vendor-mnt)"
+        mkdir -p "$_vmnt" /opt/fp5-appsupport/gpu
+        if mount -o ro,loop /var/lib/waydroid/images/vendor.img "$_vmnt" 2>/dev/null; then
+            python3 - "$_vmnt" <<'PY' || true
+import os, struct, sys
+
+vmnt = sys.argv[1]
+out_dir = "/opt/fp5-appsupport/gpu"
+
+# 64-bit mapper4: swap DRM_FORMAT_YVU420 (0x32315659) <-> DRM_FORMAT_YVU420_ANDROID (0x37393939)
+src64 = os.path.join(vmnt, "lib64/hw/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.so")
+dst64 = os.path.join(out_dir, "android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.64.so")
+if os.path.isfile(src64) and not os.path.isfile(dst64):
+    d = bytearray(open(src64, "rb").read())
+    checks = [
+        (0x109bc, 0x528acb28, 0x52872728),
+        (0x109c4, 0x72a64628, 0x72a6e728),
+        (0x10afc, 0x52872728, 0x528acb28),
+        (0x10b08, 0x72a6e728, 0x72a64628),
+    ]
+    if all(len(d) > off + 4 and struct.unpack_from("<I", d, off)[0] == old for off, old, _ in checks):
+        for off, _, new in checks:
+            struct.pack_into("<I", d, off, new)
+        open(dst64, "wb").write(d)
+        os.chmod(dst64, 0o644)
+
+# 32-bit mapper4: same CB/CR format-key swap
+src32 = os.path.join(vmnt, "lib/hw/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.so")
+dst32 = os.path.join(out_dir, "android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.32.so")
+if os.path.isfile(src32) and not os.path.isfile(dst32):
+    d = bytearray(open(src32, "rb").read())
+    checks = [
+        (0xcd18, bytes.fromhex("45f25960"), bytes.fromhex("43f63910")),
+        (0xcd1c, bytes.fromhex("c3f23120"), bytes.fromhex("c3f23970")),
+        (0xce0e, bytes.fromhex("43f63910"), bytes.fromhex("45f25960")),
+        (0xce14, bytes.fromhex("c3f23970"), bytes.fromhex("c3f23120")),
+    ]
+    if all(len(d) > off + 4 and bytes(d[off:off+4]) == old for off, old, _ in checks):
+        for off, _, new in checks:
+            d[off:off+4] = new
+        open(dst32, "wb").write(d)
+        os.chmod(dst32, 0o644)
+PY
+            umount "$_vmnt" 2>/dev/null || true
+        fi
+        rmdir "$_vmnt" 2>/dev/null || true
+    fi
+    if [ -f /opt/fp5-appsupport/gpu/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.64.so ]; then
+        cp -a /opt/fp5-appsupport/gpu/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.64.so \
+              /var/lib/waydroid/overlay/vendor/lib64/hw/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.so
+        chmod 0644 /var/lib/waydroid/overlay/vendor/lib64/hw/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.so
+    fi
+    if [ -f /opt/fp5-appsupport/gpu/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.32.so ]; then
+        cp -a /opt/fp5-appsupport/gpu/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.32.so \
+              /var/lib/waydroid/overlay/vendor/lib/hw/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.so
+        chmod 0644 /var/lib/waydroid/overlay/vendor/lib/hw/android.hardware.graphics.mapper@4.0-impl.minigbm_gbm_mesa.so
+    fi
+    cat > /var/lib/waydroid/overlay/vendor/etc/init/android.hardware.graphics.allocator@4.0-service.minigbm_gbm_mesa.rc <<EOF
+service vendor.graphics.allocator-4-0 /vendor/bin/hw/android.hardware.graphics.allocator@4.0-service.minigbm_gbm_mesa
+    interface android.hardware.graphics.allocator@4.0::IAllocator default
+    class hal animation
+    user system
+    group graphics drmrpc
+    capabilities SYS_NICE
+    setenv MESA_LOADER_DRIVER_OVERRIDE kms_swrast
+    setenv GALLIUM_DRIVER llvmpipe
+    setenv GBM_ALWAYS_SOFTWARE 1
+${alloc_preload}
+    onrestart restart surfaceflinger
+    task_profiles ServiceCapacityLow
+    disabled
+
+on early-init && property:ro.hardware.gralloc=minigbm_gbm_mesa
+    mount none /vendor/etc/vintf/manifest.disabled/gbm_mesa.allocator@4.0.xml /vendor/etc/vintf/manifest/gbm_mesa.allocator@4.0.xml ro bind
+    mount none /vendor/etc/vintf/manifest.disabled/gbm_mesa.mapper@4.0.xml /vendor/etc/vintf/manifest/gbm_mesa.mapper@4.0.xml ro bind
+    mount none /vendor/etc/vintf/manifest.disabled/empty_vintf.xml /vendor/etc/vintf/manifest/gralloc1.xml ro bind
+    stop vendor.gralloc-2-0
+    enable vendor.graphics.allocator-4-0
+EOF
+    chmod 0644 /var/lib/waydroid/overlay/vendor/etc/init/android.hardware.graphics.allocator@4.0-service.minigbm_gbm_mesa.rc
+
+    # Wycisz NfcNci.apk (brak HAL NFC w Waydroid powodowal petle crashy i przycinanie co 5 s)
+    : > /var/lib/waydroid/overlay/system/app/NfcNci/NfcNci.apk
+    chmod 0644 /var/lib/waydroid/overlay/system/app/NfcNci/NfcNci.apk
+
+    # Domyslnie uzyj sprzetowego GPU Adreno 643L:
+    # - SurfaceFlinger RenderEngine + aplikacje GLES: Google ANGLE na Turnip Vulkan (ro.hardware.egl=angle, ~45 MB SF RAM, 0 wycieku, 0 czarnego ekranu)
+    # - Aplikacje Android HWUI: SkiaVK na Turnip Vulkan (TU_DEBUG=noubwc,sysmem,nolrz eliminuja KGSL page fault)
+    # - vendor.hwcomposer-2-1: nakladka libfp5_hwc_mesa.so (ro.hardware.egl=mesa + 4-watkowy blitter ARMv8 NEON dmabuf -> wl_shm)
+    # Tryb czysto programowy (llvmpipe) mozna wymusic plikiem /etc/fp5-appsupport-software-gpu.
+    if [ ! -f /etc/fp5-appsupport-software-gpu ] && [ -f /opt/fp5-appsupport/gpu/vulkan.adreno.so ]; then
+        cp -a /opt/fp5-appsupport/gpu/vulkan.adreno.so /var/lib/waydroid/overlay/vendor/lib64/hw/vulkan.adreno.so
+        chmod 0644 /var/lib/waydroid/overlay/vendor/lib64/hw/vulkan.adreno.so
+        if [ -f /opt/fp5-appsupport/gpu/libfp5_hwc_mesa.so ]; then
+            cp -a /opt/fp5-appsupport/gpu/libfp5_hwc_mesa.so /var/lib/waydroid/overlay/vendor/lib64/libfp5_hwc_mesa.so
+            chmod 0644 /var/lib/waydroid/overlay/vendor/lib64/libfp5_hwc_mesa.so
+        fi
+        rm -f /var/lib/waydroid/overlay/vendor/etc/init/init.fp5-mesa.rc
+        cat > /var/lib/waydroid/overlay/vendor/etc/init/init.fp5-zink.rc <<'EOF'
+on early-init
+    export TU_DEBUG noubwc,sysmem,nolrz
+EOF
+        chmod 0644 /var/lib/waydroid/overlay/vendor/etc/init/init.fp5-zink.rc
+    else
+        rm -f /var/lib/waydroid/overlay/vendor/lib64/hw/vulkan.adreno.so
+        rm -f /var/lib/waydroid/overlay/vendor/lib64/libfp5_hwc_mesa.so
+        rm -f /var/lib/waydroid/overlay/vendor/etc/init/init.fp5-zink.rc
+        cat > /var/lib/waydroid/overlay/vendor/etc/init/init.fp5-mesa.rc <<'EOF'
+on early-init
+    export MESA_LOADER_DRIVER_OVERRIDE kms_swrast
+    export GALLIUM_DRIVER llvmpipe
+    export GBM_ALWAYS_SOFTWARE 1
+EOF
+        chmod 0644 /var/lib/waydroid/overlay/vendor/etc/init/init.fp5-mesa.rc
+    fi
+
+    # Nakladka V4L2 kamery Fairphone 5 (tylna /dev/video10 + przednia /dev/video11 przez fp5-appsupport-camd)
+    if [ -f /opt/fp5-appsupport/cam/libfp5_v4l2_cam.so ]; then
+        mkdir -p /var/lib/waydroid/overlay/vendor/lib /var/lib/waydroid/overlay/vendor/etc/init
+        cp -a /opt/fp5-appsupport/cam/libfp5_v4l2_cam.so /var/lib/waydroid/overlay/vendor/lib/libfp5_v4l2_cam.so
+        chmod 0644 /var/lib/waydroid/overlay/vendor/lib/libfp5_v4l2_cam.so
+        cat > /var/lib/waydroid/overlay/vendor/etc/init/android.hardware.camera.provider@2.7-external-service.rc <<'EOF'
+service vendor.camera-provider-2-7-ext /vendor/bin/hw/android.hardware.camera.provider@2.7-external-service
+    interface android.hardware.camera.provider@2.4::ICameraProvider external/0
+    interface android.hardware.camera.provider@2.5::ICameraProvider external/0
+    interface android.hardware.camera.provider@2.6::ICameraProvider external/0
+    interface android.hardware.camera.provider@2.7::ICameraProvider external/0
+    class hal
+    user cameraserver
+    group audio camera input drmrpc usb
+    ioprio rt 4
+    capabilities SYS_NICE
+    setenv LD_PRELOAD /vendor/lib/libfp5_v4l2_cam.so
+    setenv MESA_LOADER_DRIVER_OVERRIDE kms_swrast
+    setenv GALLIUM_DRIVER llvmpipe
+    setenv GBM_ALWAYS_SOFTWARE 1
+    task_profiles CameraServiceCapacity MaxPerformance
+EOF
+        chmod 0644 /var/lib/waydroid/overlay/vendor/etc/init/android.hardware.camera.provider@2.7-external-service.rc
+    fi
+
+    if [ -f /var/lib/waydroid/waydroid_base.prop ]; then
+        target_egl="mesa"
+        if [ ! -f /etc/fp5-appsupport-software-gpu ] && [ -f /var/lib/waydroid/overlay/vendor/lib64/hw/vulkan.adreno.so ] && [ -f /var/lib/waydroid/overlay/vendor/lib64/libfp5_hwc_mesa.so ]; then
+            target_egl="angle"
+        fi
+        sed -i -e "s/^ro\.hardware\.egl=.*/ro.hardware.egl=${target_egl}/" \
+               -e "s/^ro\.hardware\.gralloc=.*/ro.hardware.gralloc=minigbm_gbm_mesa/" \
+               -e "/^media\.settings\.xml=/d" \
+               -e "/^ro\.vendor\.extension_library=/d" \
+               /var/lib/waydroid/waydroid_base.prop
+        if [ ! -f /etc/fp5-appsupport-software-gpu ] && [ -f /var/lib/waydroid/overlay/vendor/lib64/hw/vulkan.adreno.so ]; then
+            gpu_props="ro.hardware.vulkan=adreno debug.hwui.renderer=skiavk ro.hwui.use_vulkan=true debug.renderengine.backend=skiaglthreaded persist.sys.disable_window_blurs=1 dalvik.vm.heapgrowthlimit=256m dalvik.vm.heapsize=512m"
+        else
+            gpu_props="ro.hardware.vulkan=pastel debug.hwui.renderer=skiagl ro.hwui.use_vulkan=false debug.renderengine.backend=skiaglthreaded persist.sys.disable_window_blurs=1 dalvik.vm.heapgrowthlimit=256m dalvik.vm.heapsize=512m"
+        fi
+        for kv in $gpu_props; do
+            k="${kv%%=*}"
+            sed -i "/^${k}=/d" /var/lib/waydroid/waydroid_base.prop
+            echo "$kv" >> /var/lib/waydroid/waydroid_base.prop
+        done
+    fi
+}
+
+cmd_install() {
+    need_root "$@"
+    ensure_binder_nodes
+    log "Instaluje silnik kontenerowy LXC Android + warstwe Hybris/Sensors z SailfishOS:Chum..."
+    if ! zypper lr | grep -qi chum; then
+        warn "Repozytorium Chum nie jest aktywne — uruchamiam fp5-sfos-postinstall --stores..."
+        fp5-sfos-postinstall --stores
+    fi
+
+    zypper --non-interactive --gpg-auto-import-keys refresh || true
+    zypper --non-interactive install \
+        waydroid \
+        waydroid-gbinder-config-hybris \
+        waydroid-settings \
+        waydroid-sensors \
+        wl-clipboard || true
+
+    fix_dnsmasq_conflict
+    ensure_binder_nodes
+
+    mkdir -p /etc/modules-load.d
+    cat > /etc/modules-load.d/fp5-appsupport.conf <<'EOF'
+veth
+xt_CHECKSUM
+vhci
+EOF
+
+    systemctl daemon-reload
+    systemctl enable --now fp5-appsupport-gpsd.service fp5-appsupport-btd.service fp5-appsupport-powerd.service fp5-appsupport-camd.service || true
+
+    ok "Silnik FP5-AppSupport oraz uslugi mostkow GPS i Bluetooth sa zainstalowane!"
+    log "Nastepny krok — pobierz obraz systemu Android:"
+    log "  devel-su fp5-appsupport init --gapps    (z Google Play Store)"
+    log "  devel-su fp5-appsupport init --vanilla  (czysty Android pod F-Droid / microG)"
+}
+
+cmd_init() {
+    need_root "$@"
+    flavor="VANILLA"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --gapps)   flavor="GAPPS" ;;
+            --vanilla) flavor="VANILLA" ;;
+            *) err "Nieznana opcja: $1 (uzyj --vanilla lub --gapps)"; exit 1 ;;
+        esac
+        shift
+    done
+
+    if ! command -v waydroid >/dev/null 2>&1; then
+        err "Najpierw uruchom: devel-su fp5-appsupport install"
+        exit 1
+    fi
+
+    fix_dnsmasq_conflict
+    ensure_binder_nodes
+    log "Inicjalizacja obrazu Androida dla FP5-AppSupport (wariant: ${flavor})..."
+    waydroid init -s "$flavor" -f
+
+    configure_lxc_hardware_mounts
+
+    log "Wlaczam tryb Lipstick fullscreen (multi_windows=false, uevent=true)..."
+    waydroid prop set persist.waydroid.multi_windows false 2>/dev/null || true
+    waydroid prop set persist.waydroid.uevent true 2>/dev/null || true
+    waydroid prop set persist.waydroid.cursor_on_subsurface true 2>/dev/null || true
+
+    systemctl enable --now waydroid-container.service fp5-appsupport-gpsd.service fp5-appsupport-btd.service fp5-appsupport-notifd.service fp5-appsupport-powerd.service fp5-appsupport-camd.service || true
+    su - "$DEF_USER" -c "XDG_RUNTIME_DIR=/run/user/100000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/100000/dbus/user_bus_socket systemctl --user daemon-reload && XDG_RUNTIME_DIR=/run/user/100000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/100000/dbus/user_bus_socket systemctl --user enable waydroid-session.service" 2>/dev/null || true
+
+    ok "FP5-AppSupport (${flavor}) zainicjalizowany!"
+}
+
+cmd_grant_bridge() {
+    need_root "$@"
+    if [ ! -f "$BRIDGE_APK" ]; then
+        err "Nie znaleziono $BRIDGE_APK!"
+        exit 1
+    fi
+
+    log "Instaluje FP5AppSupportBridge.apk (mostek GPS + Bluetooth) w kontenerze Androida..."
+    mkdir -p "${DEF_HOME}/.local/share/waydroid/data/local/tmp"
+    cp "$BRIDGE_APK" "${DEF_HOME}/.local/share/waydroid/data/local/tmp/FP5AppSupportBridge.apk"
+    chmod 0644 "${DEF_HOME}/.local/share/waydroid/data/local/tmp/FP5AppSupportBridge.apk"
+    waydroid shell -- pm install -r -g /data/local/tmp/FP5AppSupportBridge.apk
+    rm -f "${DEF_HOME}/.local/share/waydroid/data/local/tmp/FP5AppSupportBridge.apk"
+
+    log "Nadaje uprawnienia lokalizacji (GPS + mock_location), Bluetooth, powiadomien i konfiguruje UI/klawiature PL..."
+    waydroid shell -- sh -c "
+        appops set ${BRIDGE_PKG} android:mock_location allow
+        appops set ${BRIDGE_PKG} RUN_IN_BACKGROUND allow 2>/dev/null || true
+        appops set ${BRIDGE_PKG} RUN_ANY_IN_BACKGROUND allow 2>/dev/null || true
+        dumpsys deviceidle whitelist +${BRIDGE_PKG} 2>/dev/null || true
+        cmd notification allow_listener ${BRIDGE_PKG}/.FP5NotificationListener 2>/dev/null || true
+        settings put system accelerometer_rotation 0 2>/dev/null || true
+        settings put system user_rotation 0 2>/dev/null || true
+        settings put global window_animation_scale 0.5 2>/dev/null || true
+        settings put global transition_animation_scale 0.5 2>/dev/null || true
+        settings put global animator_duration_scale 0.5 2>/dev/null || true
+        settings put global policy_control immersive.status=* 2>/dev/null || true
+        cmd lock_settings set-disabled true 2>/dev/null || true
+        setprop persist.sys.timezone Europe/Warsaw 2>/dev/null || true
+        settings put secure enabled_input_methods 'com.android.inputmethod.latin/.LatinIME;1124698716;-921088104' 2>/dev/null || true
+        settings put secure selected_input_method_subtype 1124698716 2>/dev/null || true
+        # Ustaw wewnetrzna glosnosc Androida na 100% (unity gain), aby fizyczne przyciski Sailfish OS
+        # sterowaly pelnym zakresem glosnosci 1:1 bez podwojnego tlumienia aplikacji Androida
+        cmd media_session volume --stream 3 --set 15 2>/dev/null || true
+        cmd media_session volume --stream 2 --set 7 2>/dev/null || true
+        cmd media_session volume --stream 5 --set 7 2>/dev/null || true
+        cmd media_session volume --stream 4 --set 7 2>/dev/null || true
+        cmd media_session volume --stream 0 --set 5 2>/dev/null || true
+        settings put system volume_music 15 2>/dev/null || true
+        settings put system volume_music_speaker 15 2>/dev/null || true
+        settings put system volume_music_ble_headset 15 2>/dev/null || true
+        settings put system volume_music_usb_headset 15 2>/dev/null || true
+        settings put system volume_ring 7 2>/dev/null || true
+        settings put system volume_notification 7 2>/dev/null || true
+        settings put system volume_alarm 7 2>/dev/null || true
+        settings put system volume_voice 5 2>/dev/null || true
+        settings put system volume_voice_speaker 5 2>/dev/null || true
+        settings put system volume_voice_ble_headset 5 2>/dev/null || true
+        # Stabilnosc Google Play Services / GApps (whitelist Doze, brak ubijania w tle, uprawnienia runtime)
+        settings put global device_provisioned 1 2>/dev/null || true
+        settings put secure user_setup_complete 1 2>/dev/null || true
+        settings put secure location_mode 3 2>/dev/null || true
+        for gpkg in com.google.android.gms com.google.android.gsf com.android.vending; do
+            if pm list packages \"\$gpkg\" 2>/dev/null | grep -q \"\$gpkg\"; then
+                dumpsys deviceidle whitelist +\$gpkg 2>/dev/null || true
+                appops set \$gpkg RUN_IN_BACKGROUND allow 2>/dev/null || true
+                appops set \$gpkg RUN_ANY_IN_BACKGROUND allow 2>/dev/null || true
+                appops set \$gpkg WAKE_LOCK allow 2>/dev/null || true
+                appops set \$gpkg POST_NOTIFICATION allow 2>/dev/null || true
+                am set-standby-bucket \$gpkg active 2>/dev/null || true
+            fi
+        done
+        for gperm in android.permission.ACCESS_FINE_LOCATION android.permission.ACCESS_COARSE_LOCATION android.permission.ACCESS_BACKGROUND_LOCATION android.permission.POST_NOTIFICATIONS android.permission.READ_PHONE_STATE android.permission.BLUETOOTH_CONNECT android.permission.BLUETOOTH_SCAN; do
+            pm grant com.google.android.gms \$gperm 2>/dev/null || true
+        done
+        for vperm in android.permission.POST_NOTIFICATIONS android.permission.ACCESS_COARSE_LOCATION android.permission.GET_ACCOUNTS; do
+            pm grant com.android.vending \$vperm 2>/dev/null || true
+        done
+        am start-foreground-service -n ${BRIDGE_PKG}/.HardwareBridgeService 2>/dev/null || am startservice -n ${BRIDGE_PKG}/.HardwareBridgeService 2>/dev/null || true
+    "
+
+    ok "FP5AppSupportBridge zainstalowany, uprawnienia GPS/BT nadane, usluga mostka uruchomiona!"
+    su - "$DEF_USER" -c "XDG_RUNTIME_DIR=/run/user/100000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/100000/dbus/user_bus_socket /usr/local/bin/fp5-appsupport-launcher-sync" || true
+}
+
+cmd_start() {
+    need_root "$@"
+    log "Uruchamiam FP5-AppSupport (kontener + mostki GPS, Bluetooth i powiadomien)..."
+    configure_lxc_hardware_mounts
+    systemctl start fp5-appsupport-gpsd.service fp5-appsupport-btd.service fp5-appsupport-notifd.service fp5-appsupport-powerd.service fp5-appsupport-camd.service waydroid-container.service || true
+    su - "$DEF_USER" -c "XDG_RUNTIME_DIR=/run/user/100000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/100000/dbus/user_bus_socket systemctl --user start waydroid-session.service" 2>/dev/null || true
+    ok "Uslugi FP5-AppSupport dzialaja."
+}
+
+cmd_stop() {
+    need_root "$@"
+    log "Zatrzymuje FP5-AppSupport i przywracam Bluetooth do Sailfish OS..."
+    fp5-appsupport-btd handoff sailfish >/dev/null 2>&1 || true
+    su - "$DEF_USER" -c "XDG_RUNTIME_DIR=/run/user/100000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/100000/dbus/user_bus_socket systemctl --user stop waydroid-session.service" 2>/dev/null || true
+    su - "$DEF_USER" -c "waydroid session stop" 2>/dev/null || true
+    systemctl stop waydroid-container.service 2>/dev/null || true
+    ok "FP5-AppSupport zatrzymany."
+}
+
+cmd_bt_mode() {
+    target="${1:-status}"
+    case "$target" in
+        shared|sailfish)
+            need_root "$@"
+            fp5-appsupport-btd handoff sailfish
+            ;;
+        android|exclusive)
+            need_root "$@"
+            fp5-appsupport-btd handoff android
+            ;;
+        status)
+            fp5-appsupport-btd status
+            ;;
+        *)
+            err "Uzycie: fp5-appsupport bt-mode [shared|android|status]"
+            exit 1
+            ;;
+    esac
+}
+
+cmd_install_browser() {
+    choice="${1:-fennec}"
+    tmpdir="/tmp/fp5-appsupport-apk"
+    mkdir -p "$tmpdir"
+    case "$choice" in
+        fdroid)
+            curl -fSL -o "$tmpdir/F-Droid.apk" "https://f-droid.org/F-Droid.apk"
+            waydroid app install "$tmpdir/F-Droid.apk"
+            ;;
+        fennec)
+            curl -fSL -o "$tmpdir/F-Droid.apk" "https://f-droid.org/F-Droid.apk"
+            waydroid app install "$tmpdir/F-Droid.apk" || true
+            url="$(curl -sL "https://f-droid.org/api/v1/packages/org.mozilla.fennec_fdroid" | python3 -c "import sys,json; d=json.load(sys.stdin); print(f'https://f-droid.org/repo/org.mozilla.fennec_fdroid_{d[\"suggestedVersionCode\"]}.apk')" 2>/dev/null || true)"
+            [ -n "$url" ] && curl -fSL -o "$tmpdir/fennec.apk" "$url" && waydroid app install "$tmpdir/fennec.apk"
+            ;;
+        cromite)
+            url="$(curl -sL "https://api.github.com/repos/uazo/cromite/releases/latest" | python3 -c "import sys,json; d=json.load(sys.stdin); print(next((a['browser_download_url'] for a in d.get('assets',[]) if a['name']=='arm64_ChromePublic.apk'), ''))" 2>/dev/null || true)"
+            [ -n "$url" ] && curl -fSL -o "$tmpdir/cromite.apk" "$url" && waydroid app install "$tmpdir/cromite.apk"
+            ;;
+        *)
+            err "Dostepne przegladarki: fennec, cromite, fdroid"
+            exit 1
+            ;;
+    esac
+    rm -rf "$tmpdir"
+    su - "$DEF_USER" -c "/usr/local/bin/fp5-appsupport-launcher-sync" 2>/dev/null || true
+    ok "Zainstalowano ${choice} i zsynchronizowano ikony w Sailfish OS."
+}
+
+cmd_certify() {
+    need_root "$@"
+    gsf_id="$(waydroid shell -- sh -c "ANDROID_RUNTIME_ROOT=/apex/com.android.runtime ANDROID_DATA=/data ANDROID_TZDATA_ROOT=/apex/com.android.tzdata ANDROID_I18N_ROOT=/apex/com.android.i18n sqlite3 /data/data/com.google.android.gsf/databases/gservices.db \"select value from main where name = 'android_id';\"" 2>/dev/null || true)"
+    if [ -n "$gsf_id" ]; then
+        ok "Google GSF Device ID: $gsf_id"
+        echo "Zarejestruj na: https://www.google.com/android/uncertified/"
+    else
+        warn "Brak GSF ID (wymaga wariantu --gapps i pierwszego uruchomienia)."
+    fi
+}
+
+cmd_status() {
+    echo "=== FP5-AppSupport (Fairphone 5 Sailfish OS) ==="
+    echo "  Silnik LXC/Waydroid:   $(command -v waydroid || echo 'NIE ZAINSTALOWANO')"
+    echo "  Mostek GPS (gpsd):     $(systemctl is-active fp5-appsupport-gpsd.service 2>/dev/null || echo 'inactive')"
+    echo "  Mostek BT (btd):       $(systemctl is-active fp5-appsupport-btd.service 2>/dev/null || echo 'inactive')"
+    echo "  Powiadomienia (notifd):$(systemctl is-active fp5-appsupport-notifd.service 2>/dev/null || echo 'inactive')"
+    echo "  Energia/CPU (powerd):  $(systemctl is-active fp5-appsupport-powerd.service 2>/dev/null || echo 'inactive') ($(cat /run/fp5-appsupport/power_state 2>/dev/null || echo 'brak'))"
+    echo "  Mostek kamery (camd):  $(systemctl is-active fp5-appsupport-camd.service 2>/dev/null || echo 'inactive')"
+    echo "  Kontener Android:      $(systemctl is-active waydroid-container.service 2>/dev/null || echo 'inactive')"
+    echo "  Proxy HCI (arm64):     $([ -x /usr/local/bin/fp5-bt-hci-proxy ] && echo 'OK' || echo 'BRAK')"
+    echo "  Bridge APK:            $([ -f "$BRIDGE_APK" ] && echo "OK ($BRIDGE_APK)" || echo 'BRAK')"
+    echo "  Binder puddlejumper:   $([ -e /dev/puddlejumper ] && echo 'OK (/dev/puddlejumper)' || echo 'tylko /dev/binderfs')"
+    echo "  Wspoldzielony katalog: ${DEF_HOME}/android_storage"
+    echo ""
+    echo "--- Sonda Bluetooth HCI ---"
+    /usr/local/bin/fp5-bt-hci-proxy --probe 2>/dev/null || true
+    echo ""
+    echo "--- Sonda BlueZ 5 ---"
+    /usr/local/bin/fp5-appsupport-btd status 2>/dev/null || true
+    echo ""
+    echo "--- Sonda GPS (GeoClue Hybris) ---"
+    /usr/local/bin/fp5-appsupport-gpsd --once 2>/dev/null || true
+}
+
+usage() {
+    cat <<'EOF'
+Uzycie: fp5-appsupport <KOMENDA> [OPCJE]
+  install                          Zainstaluj warstwe LXC + Hybris + uslugi GPS/BT
+  init [--vanilla | --gapps]       Pobierz obraz Androida i skonfiguruj tryb AppSupport-style
+  start | stop                     Uruchom / zatrzymaj kontener oraz mostki GPS, BT i powiadomien
+  grant-bridge                     Zainstaluj FP5AppSupportBridge.apk, nadaj uprawnienia GPS/BT i uruchom mostek
+  sync-apps                        Zsynchronizuj ikony aplikacji Androida na ekran glowny Sailfish OS
+  bt-mode [shared|android|status]  Przelacz Bluetooth: wspoldzielony BlueZ5 vs pelny HCI dla Androida
+  gps-status                       Odczytaj biezacy fix GPS z Sailfish GeoClue Hybris
+  install-apk <plik.apk>           Zainstaluj dowolny plik APK i dodaj ikone do Sailfish OS
+  install-browser [fennec|cromite|fdroid]
+  certify                          Wyswietl Google GSF Device ID dla Google Play (--gapps)
+  status                           Pelna diagnostyka FP5-AppSupport, GPS i Bluetooth
+EOF
+}
+
+cmd="${1:-help}"
+[ $# -gt 0 ] && shift
+case "$cmd" in
+    install)         cmd_install "$@" ;;
+    init)            cmd_init "$@" ;;
+    start)           cmd_start "$@" ;;
+    stop)            cmd_stop "$@" ;;
+    grant-bridge)    cmd_grant_bridge "$@" ;;
+    sync-apps)       /usr/local/bin/fp5-appsupport-launcher-sync ;;
+    bt-mode)         cmd_bt_mode "$@" ;;
+    gps-status)      /usr/local/bin/fp5-appsupport-gpsd --once ;;
+    install-apk)     waydroid app install "$1" && /usr/local/bin/fp5-appsupport-launcher-sync ;;
+    install-browser) cmd_install_browser "$@" ;;
+    certify)         cmd_certify "$@" ;;
+    status|diagnose) cmd_status ;;
+    help|-h|--help)  usage ;;
+    *)               err "Nieznana komenda: $cmd"; usage; exit 1 ;;
+esac

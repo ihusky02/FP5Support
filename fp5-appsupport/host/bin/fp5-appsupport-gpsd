@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+"""fp5-appsupport-gpsd - Live Sailfish OS GeoClue Hybris (Qualcomm QTI GNSS 2.1) -> Android Location Bridge.
+
+Reads live hardware GPS coordinates from Sailfish OS's native Geoclue Hybris D-Bus
+provider (org.freedesktop.Geoclue.Providers.Hybris, with MLSDB fallback) and streams
+JSON + NMEA 0183 fixes over TCP (29470) and UNIX socket (/run/fp5-appsupport/gps.sock)
+to FP5AppSupportBridge.apk inside the Android container.
+
+Compatible with Sailfish OS 5.0+ (Python 3.8+, gdbus / dbus-send).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import pwd
+import re
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+RUN_DIR = Path("/run/fp5-appsupport")
+SOCK_PATH = RUN_DIR / "gps.sock"
+DISPLAY_STATE_FILE = RUN_DIR / "display_state"
+TCP_HOST = "0.0.0.0"
+TCP_PORT = 29470
+
+HYBRIS_DEST = "org.freedesktop.Geoclue.Providers.Hybris"
+HYBRIS_PATH = "/org/freedesktop/Geoclue/Providers/Hybris"
+MLSDB_DEST = "org.freedesktop.Geoclue.Providers.Mlsdb"
+MLSDB_PATH = "/org/freedesktop/Geoclue/Providers/Mlsdb"
+
+FLOAT_RE = re.compile(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
+
+
+def _drop_to_defaultuser() -> None:
+    try:
+        pw = pwd.getpwnam("defaultuser")
+    except KeyError:
+        pw = pwd.getpwnam("nemo")
+    os.setgid(pw.pw_gid)
+    os.setuid(pw.pw_uid)
+
+
+def run_cmd(cmd: List[str], timeout: int = 5) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    sailfish_bus = Path("/run/user/100000/dbus/user_bus_socket")
+    if sailfish_bus.exists():
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={sailfish_bus}"
+        env["XDG_RUNTIME_DIR"] = "/run/user/100000"
+        if os.geteuid() == 0 and cmd and cmd[0] == "gdbus" and "--session" in cmd:
+            return subprocess.run(
+                cmd,
+                env=env,
+                preexec_fn=_drop_to_defaultuser,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+    elif "DBUS_SESSION_BUS_ADDRESS" not in env and Path("/run/user/100000/bus").exists():
+        env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/run/user/100000/bus"
+    return subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
+
+
+def _format_nmea_lat(lat: float) -> Tuple[str, str]:
+    hemi = "N" if lat >= 0 else "S"
+    val = abs(lat)
+    deg = int(val)
+    mins = (val - deg) * 60.0
+    return f"{deg:02d}{mins:07.4f}", hemi
+
+
+def _format_nmea_lon(lon: float) -> Tuple[str, str]:
+    hemi = "E" if lon >= 0 else "W"
+    val = abs(lon)
+    deg = int(val)
+    mins = (val - deg) * 60.0
+    return f"{deg:03d}{mins:07.4f}", hemi
+
+
+def _nmea_checksum(body: str) -> str:
+    cs = 0
+    for ch in body:
+        cs ^= ord(ch)
+    return f"${body}*{cs:02X}"
+
+
+def build_nmea_gga(lat: float, lon: float, alt: float, sats: int, ts: float) -> str:
+    dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+    t_str = dt.strftime("%H%M%S.00")
+    lat_s, lat_h = _format_nmea_lat(lat)
+    lon_s, lon_h = _format_nmea_lon(lon)
+    body = f"GPGGA,{t_str},{lat_s},{lat_h},{lon_s},{lon_h},1,{min(sats, 12):02d},1.0,{alt:.1f},M,0.0,M,,"
+    return _nmea_checksum(body)
+
+
+def build_nmea_rmc(lat: float, lon: float, speed_mps: float, bearing: float, ts: float) -> str:
+    dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+    t_str = dt.strftime("%H%M%S.00")
+    d_str = dt.strftime("%d%m%y")
+    lat_s, lat_h = _format_nmea_lat(lat)
+    lon_s, lon_h = _format_nmea_lon(lon)
+    knots = max(0.0, speed_mps) * 1.943844
+    body = f"GPRMC,{t_str},A,{lat_s},{lat_h},{lon_s},{lon_h},{knots:.2f},{bearing:.1f},{d_str},,,"
+    return _nmea_checksum(body)
+
+
+def query_geoclue_position(dest: str, obj_path: str) -> Optional[Dict[str, Any]]:
+    """Query org.freedesktop.Geoclue.Position.GetPosition via gdbus (session or system bus)."""
+    for bus_flag in ("--session", "--system"):
+        res = run_cmd(
+            [
+                "gdbus",
+                "call",
+                bus_flag,
+                "--dest",
+                dest,
+                "--object-path",
+                obj_path,
+                "--method",
+                "org.freedesktop.Geoclue.Position.GetPosition",
+            ],
+            timeout=3,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            # Expected tuple: (fields:int32, timestamp:int32, lat:double, lon:double, alt:double, (level, horiz, vert))
+            nums = [float(x) for x in FLOAT_RE.findall(res.stdout)]
+            if len(nums) >= 5:
+                fields = int(nums[0])
+                # Geoclue PositionFields bitmask: 1=lat, 2=lon, 4=alt
+                has_lat_lon = (fields & 3) == 3
+                lat, lon, alt = nums[2], nums[3], nums[4]
+                acc = nums[6] if len(nums) >= 7 and nums[6] > 0 else 8.0
+                if has_lat_lon and not (math.isnan(lat) or math.isnan(lon)) and (abs(lat) > 1e-6 or abs(lon) > 1e-6):
+                    return {
+                        "valid": True,
+                        "source": dest,
+                        "lat": lat,
+                        "lon": lon,
+                        "alt": alt if (fields & 4) else 0.0,
+                        "accuracy": acc,
+                        "ts": time.time(),
+                    }
+            return {"valid": False, "source": dest, "ts": time.time()}
+    return None
+
+
+def query_geoclue_velocity(dest: str, obj_path: str) -> Tuple[float, float]:
+    for bus_flag in ("--session", "--system"):
+        res = run_cmd(
+            [
+                "gdbus",
+                "call",
+                bus_flag,
+                "--dest",
+                dest,
+                "--object-path",
+                obj_path,
+                "--method",
+                "org.freedesktop.Geoclue.Velocity.GetVelocity",
+            ],
+            timeout=2,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            nums = [float(x) for x in FLOAT_RE.findall(res.stdout)]
+            if len(nums) >= 4:
+                fields = int(nums[0])
+                speed = nums[2] if (fields & 1) else 0.0
+                bearing = nums[3] if (fields & 2) else 0.0
+                return max(0.0, speed), bearing
+    return 0.0, 0.0
+
+
+def query_geoclue_satellites(dest: str, obj_path: str) -> int:
+    for bus_flag in ("--session", "--system"):
+        res = run_cmd(
+            [
+                "gdbus",
+                "call",
+                bus_flag,
+                "--dest",
+                dest,
+                "--object-path",
+                obj_path,
+                "--method",
+                "org.freedesktop.Geoclue.Satellite.GetSatellite",
+            ],
+            timeout=2,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            nums = [float(x) for x in FLOAT_RE.findall(res.stdout)]
+            if len(nums) >= 3:
+                return max(0, int(nums[1]))
+    return 0
+
+
+def ensure_geoclue_reference() -> None:
+    """Ask geoclue-hybris to stay active by calling AddReference on session/system bus."""
+    for bus_flag in ("--session", "--system"):
+        res = run_cmd(
+            [
+                "gdbus",
+                "call",
+                bus_flag,
+                "--dest",
+                HYBRIS_DEST,
+                "--object-path",
+                HYBRIS_PATH,
+                "--method",
+                "org.freedesktop.Geoclue.AddReference",
+            ],
+            timeout=2,
+        )
+        if res.returncode == 0:
+            return
+
+
+def _read_display_state() -> str:
+    try:
+        if DISPLAY_STATE_FILE.is_file():
+            val = DISPLAY_STATE_FILE.read_text(encoding="utf-8", errors="ignore").strip()
+            if val in ("on", "dimmed", "off"):
+                return val
+    except Exception:
+        pass
+    return "on"
+
+
+def poll_fix() -> Dict[str, Any]:
+    fix = query_geoclue_position(HYBRIS_DEST, HYBRIS_PATH)
+    sats = 0
+    speed, bearing = (0.0, 0.0)
+    if fix and fix.get("valid"):
+        sats = query_geoclue_satellites(HYBRIS_DEST, HYBRIS_PATH)
+        speed, bearing = query_geoclue_velocity(HYBRIS_DEST, HYBRIS_PATH)
+    else:
+        mls = query_geoclue_position(MLSDB_DEST, MLSDB_PATH)
+        if mls and mls.get("valid"):
+            fix = mls
+
+    if not fix:
+        fix = {"valid": False, "source": "none", "ts": time.time()}
+
+    fix["speed"] = speed
+    fix["bearing"] = bearing
+    fix["satellites"] = sats
+    if fix.get("valid"):
+        fix["nmea_gga"] = build_nmea_gga(fix["lat"], fix["lon"], fix["alt"], sats or 8, fix["ts"])
+        fix["nmea_rmc"] = build_nmea_rmc(fix["lat"], fix["lon"], speed, bearing, fix["ts"])
+    return fix
+
+
+class GpsBroadcastServer:
+    def __init__(self, tcp_port: int, sock_path: Path, interval: float) -> None:
+        self.tcp_port = tcp_port
+        self.sock_path = sock_path
+        self.interval = interval
+        self.clients: List[socket.socket] = []
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.latest_line = json.dumps({"valid": False, "satellites": 0, "ts": time.time()}) + "\n"
+
+    def _add_client(self, conn: socket.socket) -> None:
+        conn.settimeout(5.0)
+        with self.lock:
+            self.clients.append(conn)
+            try:
+                conn.sendall(self.latest_line.encode("utf-8"))
+            except OSError:
+                pass
+
+    def _accept_loop(self, srv: socket.socket, label: str) -> None:
+        srv.settimeout(1.0)
+        while not self.stop_event.is_set():
+            try:
+                conn, _ = srv.accept()
+                self._add_client(conn)
+            except socket.timeout:
+                continue
+            except OSError:
+                if self.stop_event.is_set():
+                    break
+                time.sleep(0.5)
+        try:
+            srv.close()
+        except OSError:
+            pass
+
+    def _broadcast(self, payload: bytes) -> None:
+        dead: List[socket.socket] = []
+        with self.lock:
+            for c in self.clients:
+                try:
+                    c.sendall(payload)
+                except OSError:
+                    dead.append(c)
+            for c in dead:
+                self.clients.remove(c)
+                try:
+                    c.close()
+                except OSError:
+                    pass
+
+    def run(self) -> int:
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(str(RUN_DIR), 0o755)
+
+        tcp_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        tcp_srv.bind((TCP_HOST, self.tcp_port))
+        tcp_srv.listen(8)
+        threading.Thread(target=self._accept_loop, args=(tcp_srv, "tcp"), daemon=True).start()
+
+        if self.sock_path.exists():
+            try:
+                self.sock_path.unlink()
+            except OSError:
+                pass
+        unix_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        unix_srv.bind(str(self.sock_path))
+        os.chmod(str(self.sock_path), 0o666)
+        unix_srv.listen(8)
+        threading.Thread(target=self._accept_loop, args=(unix_srv, "unix"), daemon=True).start()
+
+        print(f"[fp5-appsupport-gpsd] Listening on TCP :{self.tcp_port} and {self.sock_path}", flush=True)
+        ref_tick = 0
+        last_valid = False
+        invalid_off_streak = 0
+        while not self.stop_event.is_set():
+            with self.lock:
+                has_clients = len(self.clients) > 0
+            if not has_clients:
+                last_valid = False
+                invalid_off_streak = 0
+                self.stop_event.wait(2.0)
+                continue
+
+            disp = _read_display_state()
+            # When screen is OFF and no active GPS fix is running, let GNSS hardware sleep completely
+            if disp == "off" and not last_valid:
+                hb = json.dumps({"valid": False, "satellites": 0, "idle": True, "ts": time.time()}, separators=(",", ":")) + "\n"
+                self.latest_line = hb
+                self._broadcast(hb.encode("utf-8"))
+                # Wake up early if display turns back on
+                for _ in range(20):
+                    if self.stop_event.wait(1.0) or _read_display_state() != "off":
+                        break
+                continue
+
+            if disp == "on" and ref_tick % 30 == 0:
+                ensure_geoclue_reference()
+            ref_tick += 1
+
+            fix = poll_fix()
+            is_valid = bool(fix.get("valid"))
+            if disp == "off":
+                if is_valid:
+                    invalid_off_streak = 0
+                else:
+                    invalid_off_streak += 1
+                    if invalid_off_streak >= 6:
+                        last_valid = False
+            else:
+                last_valid = is_valid
+                invalid_off_streak = 0
+
+            line = json.dumps(fix, separators=(",", ":")) + "\n"
+            self.latest_line = line
+            self._broadcast(line.encode("utf-8"))
+
+            if disp == "off":
+                wait_sec = 5.0
+            elif is_valid:
+                wait_sec = self.interval
+            else:
+                wait_sec = max(3.0, self.interval * 3.0)
+            self.stop_event.wait(wait_sec)
+        return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Sailfish OS GeoClue Hybris -> Android GPS Bridge Daemon")
+    parser.add_argument("--once", action="store_true", help="Query current Sailfish GNSS fix once and print JSON")
+    parser.add_argument("--port", type=int, default=TCP_PORT)
+    parser.add_argument("--interval", type=float, default=1.0)
+    args = parser.parse_args()
+
+    if args.once:
+        ensure_geoclue_reference()
+        print(json.dumps(poll_fix(), indent=2))
+        return 0
+
+    srv = GpsBroadcastServer(args.port, SOCK_PATH, args.interval)
+
+    def _handle_sig(_sig: int, _frame: Any) -> None:
+        srv.stop_event.set()
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+    return srv.run()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,108 @@
+#!/bin/sh
+# fp5-appsupport-launch - Uruchamia wybrana aplikacje Androida bezposrednio na ekranie Sailfish OS
+set -eu
+
+PKG="${1:-}"
+if [ -z "$PKG" ]; then
+    base="$(basename "$0")"
+    case "$base" in
+        fp5-launch-*) PKG="${base#fp5-launch-}" ;;
+        *) PKG="com.fp5.appsupport.bridge" ;;
+    esac
+fi
+
+export XDG_RUNTIME_DIR="/run/user/100000"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/100000/dbus/user_bus_socket"
+export WAYLAND_DISPLAY="../../display/wayland-0"
+
+if ! command -v waydroid >/dev/null 2>&1; then
+    echo "FP5-AppSupport runtime nie jest jeszcze zainstalowany." >&2
+    exit 1
+fi
+
+sock_cmd() {
+    cmd="$1"
+    if [ -S /run/fp5-appsupport/poke.sock ]; then
+        python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(4.0)
+s.connect("/run/fp5-appsupport/poke.sock")
+cmd = sys.argv[1]
+if cmd:
+    s.sendall((cmd + "\n").encode())
+out = s.recv(64).decode(errors="ignore").strip()
+s.close()
+print(out)
+' "$cmd" 2>/dev/null || true
+    fi
+}
+
+if ! waydroid status 2>/dev/null | grep -q "Session:.*RUNNING"; then
+    systemctl --user start waydroid-session.service >/dev/null 2>&1 || waydroid session start >/dev/null 2>&1 &
+    i=0
+    while [ "$i" -lt 30 ]; do
+        sleep 1
+        if waydroid status 2>/dev/null | grep -q "Container:.*RUNNING"; then
+            break
+        fi
+        i=$((i + 1))
+    done
+fi
+
+# Sprawdz czy ekran blokady Androida (Keyguard/PIN) jest aktywny; jesli Android jest odblokowany,
+# przenies poprzednia aplikacje (np. Moje ING) czysto do tla przez HOME, aby nie mignela przy starcie
+# ani nie wyskakiwala po nacisnieciu Wstecz.
+prep_state="$(sock_cmd "PREPARE ${PKG}")"
+
+# Jesli okno Waydroid jest juz otwarte w tle (zminimalizowane w Lipsticku),
+# zamknij stare okno Wayland, aby Lipstick natychmiast podniosl nowe na pierwszy plan.
+cur_open="$(waydroid prop get waydroid.open_windows 2>/dev/null | tr -d '\r\n' || true)"
+if [ -n "$cur_open" ] && [ "$cur_open" != "0" ]; then
+    waydroid prop set waydroid.active_apps none >/dev/null 2>&1 || true
+    sock_cmd "POKE" >/dev/null
+    j=0
+    while [ "$j" -lt 10 ]; do
+        ow="$(waydroid prop get waydroid.open_windows 2>/dev/null | tr -d '\r\n' || true)"
+        if [ "$ow" = "0" ] || [ -z "$ow" ]; then
+            break
+        fi
+        sleep 0.1
+        j=$((j + 1))
+    done
+fi
+
+# Uruchom wylacznie wskazana aplikacje Androida
+waydroid app launch "$PKG" >/dev/null 2>&1 || true
+
+# Jesli Android ma aktywny ekran PIN (Keyguard), hwcomposer ukrywa okno gdy active_apps != Waydroid,
+# przez co zadna aplikacja nie moglaby sie pokazac. Przelaczamy wtedy active_apps=Waydroid,
+# aby natychmiast wyswietlic ekran wpisania PIN (po odblokowaniu od razu otwiera sie $PKG).
+if [ "$prep_state" = "locked" ]; then
+    waydroid prop set waydroid.active_apps Waydroid >/dev/null 2>&1 || true
+    sock_cmd "POKE" >/dev/null
+fi
+
+j=0
+while [ "$j" -lt 15 ]; do
+    ow="$(waydroid prop get waydroid.open_windows 2>/dev/null | tr -d '\r\n' || true)"
+    if [ -n "$ow" ] && [ "$ow" != "0" ]; then
+        break
+    fi
+    if [ "$j" = "2" ] || [ "$j" = "6" ]; then
+        sock_cmd "POKE" >/dev/null
+    elif [ "$j" = "10" ]; then
+        # Fallback: jesli okno nadal nie wstalo (np. Keyguard pojawil sie w trakcie), pozwol pokazac UI
+        waydroid prop set waydroid.active_apps Waydroid >/dev/null 2>&1 || true
+        sock_cmd "POKE" >/dev/null
+    fi
+    sleep 0.1
+    j=$((j + 1))
+done
+
+DESKTOP_FILE="/home/defaultuser/.local/share/applications/fp5-android-${PKG}.desktop"
+if [ -f "$DESKTOP_FILE" ]; then
+    dbus-send --session --dest=org.nemomobile.lipstick /LauncherModel \
+        org.nemomobile.lipstick.LauncherModel.cancelNotifyLaunching \
+        "string:${DESKTOP_FILE}" >/dev/null 2>&1 || true
+fi

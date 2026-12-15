@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""fp5-appsupport-powerd - Sailfish OS MCE -> Waydroid LXC cgroup/uclamp/Doze power governor.
+
+Monitors Sailfish OS display state via MCE D-Bus (event-driven, ~0% idle CPU)
+and dynamically tunes Fairphone 5 QCM6490 cpuset affinities, schedutil uclamp
+ceilings, and Android Deep Doze so Waydroid stays snappy while the screen is on
+and sips battery on LITTLE cores (cpu0-3) when the screen is off.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import signal
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Dict, Optional
+
+RUN_DIR = Path("/run/fp5-appsupport")
+DISPLAY_STATE_FILE = RUN_DIR / "display_state"
+POWER_STATE_FILE = RUN_DIR / "power_state"
+
+CPUSET_ROOT = Path("/sys/fs/cgroup/cpuset/lxc.payload.waydroid")
+CPU_ROOT = Path("/sys/fs/cgroup/cpu,cpuacct/lxc.payload.waydroid")
+
+# QCM6490 topology: LITTLE=0-3 (1.96 GHz), BIG=4-6 (2.40 GHz), PRIME=7 (2.71 GHz)
+ON_CPUSETS: Dict[str, str] = {
+    "top-app": "0-7",
+    "foreground": "0-6",
+    "camera-daemon": "0-6",
+    "system-background": "0-3",
+    "restricted": "0-3",
+    "background": "0-1",
+}
+
+DIMMED_CPUSETS: Dict[str, str] = {
+    "top-app": "0-6",
+    "foreground": "0-3",
+    "camera-daemon": "0-3",
+    "system-background": "0-3",
+    "restricted": "0-3",
+    "background": "0-1",
+}
+
+OFF_CPUSETS: Dict[str, str] = {
+    "top-app": "0-3",
+    "foreground": "0-3",
+    "camera-daemon": "0-3",
+    "system-background": "0-3",
+    "restricted": "0-3",
+    "background": "0-1",
+}
+
+DOZE_DELAY_SEC = 15.0
+STOP = False
+
+
+def _on_sig(_s: int, _f: object) -> None:
+    global STOP
+    STOP = True
+
+
+def _write_sysfs(path: Path, value: str) -> bool:
+    try:
+        if not path.is_file():
+            return False
+        cur = path.read_text(encoding="utf-8", errors="ignore").strip()
+        if cur == value:
+            return True
+        path.write_text(value + "\n", encoding="utf-8")
+        return True
+    except Exception:
+        return False
+
+
+def _read_sysfs(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore").strip()
+    except Exception:
+        return ""
+
+
+def get_initial_display_status() -> str:
+    try:
+        res = subprocess.run(
+            [
+                "dbus-send",
+                "--system",
+                "--print-reply",
+                "--dest=com.nokia.mce",
+                "/com/nokia/mce/request",
+                "com.nokia.mce.request.get_display_status",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        m = re.search(r'string\s+"(on|dimmed|off)"', res.stdout)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return "on"
+
+
+def _write_state_file(path: Path, text: str) -> None:
+    try:
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(text + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        tmp.replace(path)
+    except Exception:
+        pass
+
+
+class PowerGovernor:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._state = "on"
+        self._doze_forced = False
+        self._doze_timer: Optional[threading.Timer] = None
+
+    @property
+    def state(self) -> str:
+        with self._lock:
+            return self._state
+
+    def _cancel_doze_timer(self) -> None:
+        if self._doze_timer is not None:
+            self._doze_timer.cancel()
+            self._doze_timer = None
+
+    def _run_deviceidle(self, action: str) -> None:
+        try:
+            subprocess.run(
+                ["waydroid", "shell", "--", "dumpsys", "deviceidle", action],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=6,
+                check=False,
+            )
+        except Exception:
+            pass
+
+    def _enter_doze(self) -> None:
+        with self._lock:
+            if self._state != "off" or STOP:
+                return
+            self._doze_forced = True
+        self._run_deviceidle("force-idle")
+        print("[fp5-appsupport-powerd] Screen off >15s: entered Android Deep Doze (push whitelisted).", flush=True)
+
+    def apply(self, display_state: str, force: bool = False) -> None:
+        if display_state not in ("on", "dimmed", "off"):
+            display_state = "on"
+
+        unforce_needed = False
+        with self._lock:
+            if not force and display_state == self._state:
+                return
+            prev = self._state
+            self._state = display_state
+            self._cancel_doze_timer()
+            if display_state == "on" and self._doze_forced:
+                self._doze_forced = False
+                unforce_needed = True
+            elif display_state == "off":
+                self._doze_timer = threading.Timer(DOZE_DELAY_SEC, self._enter_doze)
+                self._doze_timer.daemon = True
+                self._doze_timer.start()
+
+        _write_state_file(DISPLAY_STATE_FILE, display_state)
+
+        if not CPUSET_ROOT.is_dir():
+            _write_state_file(POWER_STATE_FILE, f"{display_state} (container stopped)")
+            return
+
+        if display_state == "on":
+            # Expand parent first, then set per-class affinities
+            _write_sysfs(CPUSET_ROOT / "cpuset.cpus", "0-7")
+            for sub, cpus in ON_CPUSETS.items():
+                _write_sysfs(CPUSET_ROOT / sub / "cpuset.cpus", cpus)
+            _write_sysfs(CPU_ROOT / "cpu.uclamp.max", "max")
+            _write_sysfs(CPU_ROOT / "cpu.uclamp.min", "0")
+            profile_desc = "on (top-app=0-7, bg=0-1, sys-bg=0-3, uclamp=max)"
+        elif display_state == "dimmed":
+            _write_sysfs(CPUSET_ROOT / "cpuset.cpus", "0-6")
+            for sub, cpus in DIMMED_CPUSETS.items():
+                _write_sysfs(CPUSET_ROOT / sub / "cpuset.cpus", cpus)
+            _write_sysfs(CPU_ROOT / "cpu.uclamp.max", "60")
+            _write_sysfs(CPU_ROOT / "cpu.uclamp.min", "0")
+            profile_desc = "dimmed (top-app=0-6, fg/bg=0-3/0-1, uclamp=60%)"
+        else:
+            # Shrink child cpusets first so parent shrink to 0-3 never gets EBUSY
+            for sub, cpus in OFF_CPUSETS.items():
+                _write_sysfs(CPUSET_ROOT / sub / "cpuset.cpus", cpus)
+            _write_sysfs(CPUSET_ROOT / "cpuset.cpus", "0-3")
+            _write_sysfs(CPU_ROOT / "cpu.uclamp.max", "35")
+            _write_sysfs(CPU_ROOT / "cpu.uclamp.min", "0")
+            profile_desc = "off (LITTLE-only 0-3, bg=0-1, uclamp=35%, deep-doze)"
+
+        _write_state_file(POWER_STATE_FILE, profile_desc)
+        if force or prev != display_state:
+            print(f"[fp5-appsupport-powerd] Profile -> {profile_desc}", flush=True)
+
+        if unforce_needed:
+            threading.Thread(target=self._run_deviceidle, args=("unforce",), daemon=True).start()
+
+    def ensure_cgroup_consistent(self) -> None:
+        """Re-apply profile if Waydroid container restarted and reset background cpusets to 0-7."""
+        if not CPUSET_ROOT.is_dir():
+            return
+        bg = _read_sysfs(CPUSET_ROOT / "background" / "cpuset.cpus")
+        if bg and bg != "0-1":
+            self.apply(self.state, force=True)
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._cancel_doze_timer()
+            was_doze = self._doze_forced
+            self._doze_forced = False
+        if CPUSET_ROOT.is_dir():
+            _write_sysfs(CPUSET_ROOT / "cpuset.cpus", "0-7")
+            for sub in ON_CPUSETS:
+                _write_sysfs(CPUSET_ROOT / sub / "cpuset.cpus", "0-7")
+            _write_sysfs(CPU_ROOT / "cpu.uclamp.max", "max")
+        if was_doze:
+            self._run_deviceidle("unforce")
+
+
+def _consistency_loop(gov: PowerGovernor) -> None:
+    while not STOP:
+        for _ in range(15):
+            if STOP:
+                return
+            time.sleep(1.0)
+        gov.ensure_cgroup_consistent()
+
+
+def main() -> int:
+    signal.signal(signal.SIGINT, _on_sig)
+    signal.signal(signal.SIGTERM, _on_sig)
+
+    gov = PowerGovernor()
+    initial = get_initial_display_status()
+    print(f"[fp5-appsupport-powerd] Started (initial MCE display={initial}).", flush=True)
+    gov.apply(initial, force=True)
+
+    watcher = threading.Thread(target=_consistency_loop, args=(gov,), daemon=True)
+    watcher.start()
+
+    while not STOP:
+        proc = subprocess.Popen(
+            [
+                "gdbus",
+                "monitor",
+                "--system",
+                "--dest",
+                "com.nokia.mce",
+                "--object-path",
+                "/com/nokia/mce/signal",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        try:
+            for line in proc.stdout:
+                if STOP:
+                    break
+                if "display_status_ind" in line:
+                    m = re.search(r"'?(on|dimmed|off)'?", line.split("display_status_ind", 1)[1])
+                    if m:
+                        gov.apply(m.group(1))
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    proc.kill()
+        if not STOP:
+            time.sleep(2.0)
+
+    gov.shutdown()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

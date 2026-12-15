@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""fp5-appsupport-launcher-sync - Generates native Sailfish OS Lipstick .desktop app icons
+for every user-installed Android app inside FP5-AppSupport (AppSupport-style seamless app grid).
+"""
+
+from __future__ import annotations
+
+import os
+import pwd
+import re
+import subprocess
+from pathlib import Path
+from typing import Dict
+
+if os.geteuid() == 0:
+    _u = "defaultuser" if Path("/home/defaultuser").is_dir() else "nemo"
+    _pw = pwd.getpwnam(_u)
+    os.setgid(_pw.pw_gid)
+    os.setuid(_pw.pw_uid)
+    os.environ["HOME"] = _pw.pw_dir
+    os.environ["USER"] = _u
+
+APPS_DIR = Path.home() / ".local/share/applications"
+BIN_DIR = Path.home() / ".local/bin"
+LAUNCHER_TARGET = Path("/usr/local/bin/fp5-appsupport-launch")
+WAYDROID_ICONS_DIR = Path.home() / ".local/share/waydroid/data/icons"
+
+# Hide AOSP/LineageOS stock duplicates that Sailfish OS already provides natively
+SKIP_PKGS = {
+    "com.android.settings",
+    "com.android.documentsui",
+    "com.android.contacts",
+    "com.android.dialer",
+    "com.android.messaging",
+    "com.android.gallery3d",
+    "com.android.camera2",
+    "com.android.calculator2",
+    "com.android.deskclock",
+    "com.google.android.contacts",
+    "com.google.android.dialer",
+    "com.google.android.apps.messaging",
+    "com.google.android.apps.googlecamera.fishfood",
+    "org.lineageos.jelly",
+    "org.lineageos.aperture",
+    "org.lineageos.eleven",
+    "org.lineageos.etar",
+    "org.lineageos.recorder",
+    "org.lineageos.waydroidupdater",
+    "com.fp5.appsupport.bridge",  # already has dedicated /usr/share/applications/fp5-appsupport.desktop
+}
+
+
+def list_android_apps() -> Dict[str, str]:
+    """Return {package_name: display_name} from waydroid app list."""
+    apps: Dict[str, str] = {}
+    env = dict(os.environ)
+    uid = os.getuid()
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
+    sock = f"/run/user/{uid}/dbus/user_bus_socket"
+    if os.path.exists(sock):
+        env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={sock}")
+    res = subprocess.run(
+        ["waydroid", "app", "list"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if res.returncode != 0:
+        return apps
+    cur_name = ""
+    for line in res.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("Name:"):
+            cur_name = line.split(":", 1)[1].strip()
+        elif line.startswith("packageName:"):
+            pkg = line.split(":", 1)[1].strip()
+            if pkg and pkg not in SKIP_PKGS:
+                apps[pkg] = cur_name or pkg
+            cur_name = ""
+    return apps
+
+
+def sync() -> int:
+    APPS_DIR.mkdir(parents=True, exist_ok=True)
+    BIN_DIR.mkdir(parents=True, exist_ok=True)
+    apps = list_android_apps()
+    if not apps:
+        print("[fp5-appsupport-launcher-sync] Brak uruchomionej sesji Android lub brak aplikacji.")
+        return 1
+
+    # Remove any user-level waydroid.desktop stub (Lipstick renders stubs without Icon= as blank icons)
+    (APPS_DIR / "waydroid.desktop").unlink(missing_ok=True)
+
+    # Remove duplicate auto-generated waydroid.*.desktop entries so Sailfish launcher stays clean
+    for dup in APPS_DIR.glob("waydroid.*.desktop"):
+        dup.unlink(missing_ok=True)
+
+    # Remove stale fp5-android-*.desktop files and per-app launcher symlinks
+    valid_safe = {re.sub(r"[^a-zA-Z0-9._-]", "_", pkg) for pkg in apps}
+    for old in APPS_DIR.glob("fp5-android-*.desktop"):
+        pkg = old.stem.replace("fp5-android-", "", 1)
+        if pkg not in apps and pkg not in valid_safe:
+            old.unlink(missing_ok=True)
+    for old_link in BIN_DIR.glob("fp5-launch-*"):
+        s = old_link.name.replace("fp5-launch-", "", 1)
+        if s not in valid_safe:
+            old_link.unlink(missing_ok=True)
+
+    count = 0
+    for pkg, name in sorted(apps.items()):
+        safe = re.sub(r"[^a-zA-Z0-9._-]", "_", pkg)
+        icon_cand = WAYDROID_ICONS_DIR / f"{pkg}.png"
+        icon = str(icon_cand) if icon_cand.is_file() else "/usr/share/icons/hicolor/172x172/apps/fp5-appsupport.png"
+        # Use a unique per-app symlink basename so Sailfish OS Lipstick tracks each icon independently
+        # (prevents Lipstick from showing launching state on unrelated Android apps like Moje ING).
+        exec_link = BIN_DIR / f"fp5-launch-{safe}"
+        try:
+            if exec_link.is_symlink() or exec_link.exists():
+                if not exec_link.is_symlink() or os.readlink(exec_link) != str(LAUNCHER_TARGET):
+                    exec_link.unlink()
+                    exec_link.symlink_to(LAUNCHER_TARGET)
+            else:
+                exec_link.symlink_to(LAUNCHER_TARGET)
+            exec_cmd = f"{exec_link} {pkg}"
+        except OSError:
+            exec_cmd = f"{LAUNCHER_TARGET} {pkg}"
+        desktop = f"""[Desktop Entry]
+Type=Application
+Name={name}
+Icon={icon}
+Exec={exec_cmd}
+StartupWMClass=waydroid.{pkg}
+Categories=X-FP5-Android;
+Comment=Android app via FP5-AppSupport ({pkg})
+
+[X-Sailjail]
+Sandboxing=Disabled
+"""
+        (APPS_DIR / f"fp5-android-{safe}.desktop").write_text(desktop, encoding="utf-8")
+        count += 1
+
+    print(f"[fp5-appsupport-launcher-sync] Zsynchronizowano {count} natywnych ikon aplikacji Android na ekranie Sailfish OS.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(sync())

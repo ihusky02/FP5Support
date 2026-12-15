@@ -1,0 +1,13 @@
+[Unit]
+Description=FP5-AppSupport Sailfish BlueZ 5 & Qualcomm HCI Handoff Bridge
+After=bluebinder.service bluetooth.service dbus.service
+Wants=bluebinder.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/fp5-appsupport-btd daemon --port 29471
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
