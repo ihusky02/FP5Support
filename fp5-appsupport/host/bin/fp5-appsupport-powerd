@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
-"""fp5-appsupport-powerd - Sailfish OS MCE -> Waydroid LXC cgroup/uclamp/Doze power governor.
+"""fp5-appsupport-powerd - Sailfish OS MCE <-> Waydroid power & proximity bridge.
 
-Monitors Sailfish OS display state via MCE D-Bus (event-driven, ~0% idle CPU)
-and dynamically tunes Fairphone 5 QCM6490 cpuset affinities, schedutil uclamp
-ceilings, and Android Deep Doze so Waydroid stays snappy while the screen is on
-and sips battery on LITTLE cores (cpu0-3) when the screen is off.
+1. Sailfish OS MCE -> Waydroid LXC cgroup/uclamp/Doze power governor:
+   Monitors Sailfish OS display state via MCE D-Bus (event-driven, ~0% idle CPU)
+   and dynamically tunes Fairphone 5 QCM6490 cpuset affinities, schedutil uclamp
+   ceilings, and Android Deep Doze so Waydroid stays snappy while the screen is on
+   and sips battery on LITTLE cores (cpu0-3) when the screen is off.
+
+2. Android Proximity Screen-Off -> Sailfish OS MCE display bridge:
+   Listens for Android DisplayManagerService / DisplayPowerController display
+   transitions triggered by PROXIMITY_SCREEN_OFF_WAKE_LOCK (WhatsApp/Telegram/
+   Signal voice calls & voice notes). When mScreenOffBecauseOfProximity=true,
+   blanks Sailfish OS's physical OLED & touch panel via MCE while holding CPU
+   keepalive and skipping Deep Doze so VoIP audio & proximity wake stay instant.
 """
 
 from __future__ import annotations
@@ -17,6 +25,11 @@ import threading
 import time
 from pathlib import Path
 from typing import Dict, Optional
+
+try:
+    import dbus
+except Exception:
+    dbus = None  # type: ignore[assignment]
 
 RUN_DIR = Path("/run/fp5-appsupport")
 DISPLAY_STATE_FILE = RUN_DIR / "display_state"
@@ -117,17 +130,198 @@ def _write_state_file(path: Path, text: str) -> None:
         pass
 
 
+def _lxc_is_running() -> bool:
+    try:
+        res = subprocess.run(
+            ["lxc-info", "-P", "/var/lib/waydroid/lxc", "-n", "waydroid", "-sH"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        return res.returncode == 0 and res.stdout.strip() == "RUNNING"
+    except Exception:
+        return False
+
+
+def _android_boot_completed() -> bool:
+    if not _lxc_is_running():
+        return False
+    try:
+        res = subprocess.run(
+            ["lxc-attach", "-P", "/var/lib/waydroid/lxc", "-n", "waydroid", "--", "/system/bin/getprop", "sys.boot_completed"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            check=False,
+        )
+        return res.returncode == 0 and res.stdout.strip() == "1"
+    except Exception:
+        return False
+
+
+def _query_android_proximity_screen_off() -> Optional[bool]:
+    """Return True if Android DisplayPowerController blanked the display due to proximity."""
+    if not _lxc_is_running():
+        return None
+    try:
+        res = subprocess.run(
+            [
+                "lxc-attach",
+                "-P",
+                "/var/lib/waydroid/lxc",
+                "-n",
+                "waydroid",
+                "--",
+                "/system/bin/sh",
+                "-c",
+                "dumpsys display | grep -m1 mScreenOffBecauseOfProximity=",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            check=False,
+        )
+        out = res.stdout.strip()
+        if "mScreenOffBecauseOfProximity=true" in out:
+            return True
+        if "mScreenOffBecauseOfProximity=false" in out:
+            return False
+    except Exception:
+        pass
+    return None
+
+
+class _MceController:
+    """Persistent Sailfish OS MCE D-Bus client for proximity display blanking & CPU keepalive."""
+
+    KEEPALIVE_ID = "fp5-appsupport-proximity"
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._iface: object = None
+        self._keepalive_active = False
+
+    def _get_iface(self) -> object:
+        if dbus is None:
+            return None
+        if self._iface is None:
+            bus = dbus.SystemBus()
+            obj = bus.get_object("com.nokia.mce", "/com/nokia/mce/request")
+            self._iface = dbus.Interface(obj, "com.nokia.mce.request")
+        return self._iface
+
+    def set_display(self, on: bool) -> None:
+        method = "req_display_state_on" if on else "req_display_state_off"
+        with self._lock:
+            try:
+                iface = self._get_iface()
+                if iface is not None:
+                    getattr(iface, method)()
+                    return
+            except Exception:
+                self._iface = None
+        # Fallback to dbus-send if python-dbus hit a transient bus error
+        try:
+            subprocess.run(
+                [
+                    "dbus-send",
+                    "--system",
+                    "--dest=com.nokia.mce",
+                    "/com/nokia/mce/request",
+                    f"com.nokia.mce.request.{method}",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+        except Exception:
+            pass
+
+    def keepalive_start(self) -> int:
+        period = 45
+        with self._lock:
+            try:
+                iface = self._get_iface()
+                if iface is not None:
+                    try:
+                        p = int(iface.req_cpu_keepalive_period(self.KEEPALIVE_ID))
+                        if p > 10:
+                            period = max(15, p - 10)
+                    except Exception:
+                        pass
+                    iface.req_cpu_keepalive_start(self.KEEPALIVE_ID)
+                    self._keepalive_active = True
+            except Exception:
+                self._iface = None
+        return period
+
+    def keepalive_stop(self) -> None:
+        with self._lock:
+            if not self._keepalive_active:
+                return
+            self._keepalive_active = False
+            try:
+                iface = self._get_iface()
+                if iface is not None:
+                    iface.req_cpu_keepalive_stop(self.KEEPALIVE_ID)
+            except Exception:
+                self._iface = None
+
+
 class PowerGovernor:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._state = "on"
         self._doze_forced = False
         self._doze_timer: Optional[threading.Timer] = None
+        self._proximity_blanked = False
+        self.prox_event = threading.Event()
+        self._mce = _MceController()
 
     @property
     def state(self) -> str:
         with self._lock:
             return self._state
+
+    @property
+    def proximity_blanked(self) -> bool:
+        with self._lock:
+            return self._proximity_blanked
+
+    def set_proximity_blank(self, active: bool) -> None:
+        if active:
+            with self._lock:
+                if self._proximity_blanked:
+                    return
+                # Never hijack display if Sailfish screen was already turned off manually
+                if self._state == "off":
+                    return
+                self._proximity_blanked = True
+                self._cancel_doze_timer()
+                self.prox_event.set()
+            self._mce.keepalive_start()
+            self._mce.set_display(False)
+            print(
+                "[fp5-appsupport-powerd] Proximity NEAR (Android call/audio): blanked Sailfish display.",
+                flush=True,
+            )
+        else:
+            with self._lock:
+                if not self._proximity_blanked:
+                    return
+                self._proximity_blanked = False
+                self.prox_event.clear()
+            self._mce.set_display(True)
+            self._mce.keepalive_stop()
+            print(
+                "[fp5-appsupport-powerd] Proximity FAR (Android call/audio): restored Sailfish display.",
+                flush=True,
+            )
+
+    def renew_proximity_keepalive(self) -> int:
+        return self._mce.keepalive_start()
 
     def _cancel_doze_timer(self) -> None:
         if self._doze_timer is not None:
@@ -148,7 +342,7 @@ class PowerGovernor:
 
     def _enter_doze(self) -> None:
         with self._lock:
-            if self._state != "off" or STOP:
+            if self._state != "off" or self._proximity_blanked or STOP:
                 return
             self._doze_forced = True
         self._run_deviceidle("force-idle")
@@ -159,6 +353,7 @@ class PowerGovernor:
             display_state = "on"
 
         unforce_needed = False
+        keep_on_for_call = False
         with self._lock:
             if not force and display_state == self._state:
                 return
@@ -169,9 +364,13 @@ class PowerGovernor:
                 self._doze_forced = False
                 unforce_needed = True
             elif display_state == "off":
-                self._doze_timer = threading.Timer(DOZE_DELAY_SEC, self._enter_doze)
-                self._doze_timer.daemon = True
-                self._doze_timer.start()
+                if self._proximity_blanked:
+                    # Keep VoIP audio & proximity sensor responsive during ear-blanked call
+                    keep_on_for_call = True
+                else:
+                    self._doze_timer = threading.Timer(DOZE_DELAY_SEC, self._enter_doze)
+                    self._doze_timer.daemon = True
+                    self._doze_timer.start()
 
         _write_state_file(DISPLAY_STATE_FILE, display_state)
 
@@ -179,14 +378,18 @@ class PowerGovernor:
             _write_state_file(POWER_STATE_FILE, f"{display_state} (container stopped)")
             return
 
-        if display_state == "on":
+        if display_state == "on" or keep_on_for_call:
             # Expand parent first, then set per-class affinities
             _write_sysfs(CPUSET_ROOT / "cpuset.cpus", "0-7")
             for sub, cpus in ON_CPUSETS.items():
                 _write_sysfs(CPUSET_ROOT / sub / "cpuset.cpus", cpus)
             _write_sysfs(CPU_ROOT / "cpu.uclamp.max", "max")
             _write_sysfs(CPU_ROOT / "cpu.uclamp.min", "0")
-            profile_desc = "on (top-app=0-7, bg=0-1, sys-bg=0-3, uclamp=max)"
+            profile_desc = (
+                "off-proximity (call active: top-app=0-7, uclamp=max, no-doze)"
+                if keep_on_for_call
+                else "on (top-app=0-7, bg=0-1, sys-bg=0-3, uclamp=max)"
+            )
         elif display_state == "dimmed":
             _write_sysfs(CPUSET_ROOT / "cpuset.cpus", "0-6")
             for sub, cpus in DIMMED_CPUSETS.items():
@@ -223,6 +426,11 @@ class PowerGovernor:
             self._cancel_doze_timer()
             was_doze = self._doze_forced
             self._doze_forced = False
+            was_prox = self._proximity_blanked
+            self._proximity_blanked = False
+            self.prox_event.clear()
+        if was_prox:
+            self._mce.keepalive_stop()
         if CPUSET_ROOT.is_dir():
             _write_sysfs(CPUSET_ROOT / "cpuset.cpus", "0-7")
             for sub in ON_CPUSETS:
@@ -241,6 +449,100 @@ def _consistency_loop(gov: PowerGovernor) -> None:
         gov.ensure_cgroup_consistent()
 
 
+def _android_proximity_loop(gov: PowerGovernor) -> None:
+    """Event-driven Android DisplayManager/DisplayPowerController -> Sailfish MCE proximity bridge."""
+    while not STOP:
+        if not _android_boot_completed():
+            if gov.proximity_blanked:
+                gov.set_proximity_blank(False)
+            for _ in range(4):
+                if STOP:
+                    return
+                time.sleep(1.0)
+            continue
+
+        proc = subprocess.Popen(
+            [
+                "lxc-attach",
+                "-P",
+                "/var/lib/waydroid/lxc",
+                "-n",
+                "waydroid",
+                "--",
+                "/system/bin/logcat",
+                "-T",
+                "1",
+                "-v",
+                "tag",
+                "-s",
+                "DisplayManagerService:I",
+                "DisplayPowerController[0]:I",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        try:
+            for line in proc.stdout:
+                if STOP:
+                    break
+                s = line.strip()
+                if not s:
+                    continue
+                is_off_hint = (
+                    ("Display device changed state:" in s and s.endswith(", OFF"))
+                    or ("BrightnessEvent:" in s and "reason=screen_off" in s)
+                )
+                is_on_hint = (
+                    ("Display device changed state:" in s and s.endswith(", ON"))
+                    or (
+                        "BrightnessEvent:" in s
+                        and "reason=screen_off" not in s
+                    )
+                )
+                if is_off_hint and not gov.proximity_blanked:
+                    if _query_android_proximity_screen_off() is True:
+                        gov.set_proximity_blank(True)
+                elif is_on_hint and gov.proximity_blanked:
+                    if _query_android_proximity_screen_off() is not True:
+                        gov.set_proximity_blank(False)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    proc.kill()
+        if gov.proximity_blanked:
+            if _query_android_proximity_screen_off() is not True:
+                gov.set_proximity_blank(False)
+        if not STOP:
+            time.sleep(3.0)
+
+
+def _proximity_safety_loop(gov: PowerGovernor) -> None:
+    """Renews MCE CPU keepalive and prevents stuck-blanked screen while proximity-blanked."""
+    while not STOP:
+        gov.prox_event.wait(timeout=5.0)
+        if STOP or not gov.proximity_blanked:
+            continue
+        last_renew = time.monotonic()
+        renew_every = 40.0
+        while not STOP and gov.proximity_blanked:
+            time.sleep(2.0)
+            if not gov.proximity_blanked or STOP:
+                break
+            if _query_android_proximity_screen_off() is not True:
+                gov.set_proximity_blank(False)
+                break
+            now = time.monotonic()
+            if now - last_renew >= renew_every:
+                renew_every = float(gov.renew_proximity_keepalive())
+                last_renew = now
+
+
 def main() -> int:
     signal.signal(signal.SIGINT, _on_sig)
     signal.signal(signal.SIGTERM, _on_sig)
@@ -252,6 +554,10 @@ def main() -> int:
 
     watcher = threading.Thread(target=_consistency_loop, args=(gov,), daemon=True)
     watcher.start()
+    prox_watcher = threading.Thread(target=_android_proximity_loop, args=(gov,), daemon=True)
+    prox_watcher.start()
+    prox_safety = threading.Thread(target=_proximity_safety_loop, args=(gov,), daemon=True)
+    prox_safety.start()
 
     while not STOP:
         proc = subprocess.Popen(
