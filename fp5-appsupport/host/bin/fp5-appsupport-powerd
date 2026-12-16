@@ -160,6 +160,43 @@ def _android_boot_completed() -> bool:
         return False
 
 
+def _ensure_android_music_unity_gain() -> None:
+    """Keep Android internal STREAM_MUSIC at unity gain (15/15 = 0 dB) so Sailfish
+    PulseAudio is the single volume control (prevents silent double-attenuation)."""
+    if not _lxc_is_running():
+        return
+    try:
+        res = subprocess.run(
+            [
+                "lxc-attach",
+                "-P",
+                "/var/lib/waydroid/lxc",
+                "-n",
+                "waydroid",
+                "--",
+                "/system/bin/sh",
+                "-c",
+                "v=$(/system/bin/dumpsys audio 2>/dev/null | /system/bin/grep -A 6 -- '- STREAM_MUSIC:' | /system/bin/grep -m1 streamVolume:); "
+                "v=${v##*:}; "
+                "if [ -n \"$v\" ] && [ \"$v\" != \"15\" ]; then "
+                "/system/bin/cmd media_session volume --stream 3 --set 15 >/dev/null 2>&1; "
+                "echo fixed:$v; fi",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        out = res.stdout.strip()
+        if out.startswith("fixed:"):
+            print(
+                f"[fp5-appsupport-powerd] Restored Android STREAM_MUSIC volume {out.split(':', 1)[1]} -> 15 (0 dB unity gain).",
+                flush=True,
+            )
+    except Exception:
+        pass
+
+
 def _query_android_proximity_screen_off() -> Optional[bool]:
     """Return True if Android DisplayPowerController blanked the display due to proximity."""
     if not _lxc_is_running():
@@ -175,7 +212,7 @@ def _query_android_proximity_screen_off() -> Optional[bool]:
                 "--",
                 "/system/bin/sh",
                 "-c",
-                "dumpsys display | grep -m1 mScreenOffBecauseOfProximity=",
+                "/system/bin/dumpsys display 2>/dev/null | /system/bin/grep -m1 mScreenOffBecauseOfProximity=",
             ],
             capture_output=True,
             text=True,
@@ -412,6 +449,8 @@ class PowerGovernor:
 
         if unforce_needed:
             threading.Thread(target=self._run_deviceidle, args=("unforce",), daemon=True).start()
+        if display_state == "on" and (force or prev != "on"):
+            threading.Thread(target=_ensure_android_music_unity_gain, daemon=True).start()
 
     def ensure_cgroup_consistent(self) -> None:
         """Re-apply profile if Waydroid container restarted and reset background cpusets to 0-7."""
@@ -441,12 +480,16 @@ class PowerGovernor:
 
 
 def _consistency_loop(gov: PowerGovernor) -> None:
+    tick = 0
     while not STOP:
         for _ in range(15):
             if STOP:
                 return
             time.sleep(1.0)
         gov.ensure_cgroup_consistent()
+        tick += 1
+        if tick % 4 == 0 and gov.state == "on":
+            _ensure_android_music_unity_gain()
 
 
 def _android_proximity_loop(gov: PowerGovernor) -> None:
@@ -461,6 +504,7 @@ def _android_proximity_loop(gov: PowerGovernor) -> None:
                 time.sleep(1.0)
             continue
 
+        _ensure_android_music_unity_gain()
         proc = subprocess.Popen(
             [
                 "lxc-attach",

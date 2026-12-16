@@ -247,7 +247,15 @@ class BluetoothBridge:
                 run_cmd(["waydroid", "shell", "--", "sh", "-c", grant_cmd], timeout=12)
             else:
                 run_cmd(
-                    ["waydroid", "shell", "--", "sh", "-c", "settings put global bluetooth_on 0; svc bluetooth disable"],
+                    [
+                        "waydroid",
+                        "shell",
+                        "--",
+                        "sh",
+                        "-c",
+                        "settings put global bluetooth_on 0; svc bluetooth disable; "
+                        "cmd media_session volume --stream 3 --set 15 >/dev/null 2>&1 || true",
+                    ],
                     timeout=6,
                 )
                 time.sleep(1.2)
