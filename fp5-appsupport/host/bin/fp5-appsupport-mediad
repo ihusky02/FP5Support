@@ -106,6 +106,7 @@ class AndroidMprisPlayer(dbus.service.Object):
         self._bus = bus
         self._bus_name = None
         self._registered = False
+        self._track_seq = 1
         self._state: Dict[str, Any] = {
             "active": False,
             "app": "Android Media",
@@ -118,13 +119,19 @@ class AndroidMprisPlayer(dbus.service.Object):
         }
         super().__init__(bus, MPRIS_PATH)
 
-    def ensure_published(self) -> None:
+    def ensure_published(self, initial_state: Dict[str, Any] = None) -> None:
+        if initial_state is not None:
+            self._state = dict(initial_state)
         if self._registered:
             return
         try:
             self._bus_name = dbus.service.BusName(MPRIS_BUS_NAME, self._bus, do_not_queue=True)
             self._registered = True
-            print(f"[fp5-appsupport-mediad] Published {MPRIS_BUS_NAME} for AVRCP / MPRIS2", flush=True)
+            print(
+                f"[fp5-appsupport-mediad] Published {MPRIS_BUS_NAME} "
+                f"({self._state.get('app')}: {self._state.get('playbackStatus')})",
+                flush=True,
+            )
         except Exception as exc:
             print(f"[fp5-appsupport-mediad] Could not claim {MPRIS_BUS_NAME}: {exc}", flush=True)
 
@@ -145,7 +152,9 @@ class AndroidMprisPlayer(dbus.service.Object):
         album = str(st.get("album") or "")
         meta = dbus.Dictionary(
             {
-                "mpris:trackid": dbus.ObjectPath("/org/mpris/MediaPlayer2/fp5_android/track/1"),
+                "mpris:trackid": dbus.ObjectPath(
+                    f"/org/mpris/MediaPlayer2/fp5_android/track/{self._track_seq}"
+                ),
                 "xesam:title": dbus.String(title),
             },
             signature="sv",
@@ -156,15 +165,25 @@ class AndroidMprisPlayer(dbus.service.Object):
             meta["xesam:album"] = dbus.String(album)
         return meta
 
+    def _desktop_entry(self) -> str:
+        pkg = str(self._state.get("package") or "").strip()
+        if pkg:
+            candidate = Path.home() / ".local" / "share" / "applications" / f"waydroid.{pkg}.desktop"
+            if candidate.is_file():
+                return f"waydroid.{pkg}"
+        return "fp5-appsupport"
+
     def _root_props(self) -> dbus.Dictionary:
         identity = str(self._state.get("app") or "Android Media")
         return dbus.Dictionary(
             {
                 "CanQuit": dbus.Boolean(False),
                 "CanRaise": dbus.Boolean(False),
+                "CanSetFullscreen": dbus.Boolean(False),
+                "Fullscreen": dbus.Boolean(False),
                 "HasTrackList": dbus.Boolean(False),
                 "Identity": dbus.String(identity),
-                "DesktopEntry": dbus.String("harbour-galaxybuds"),
+                "DesktopEntry": dbus.String(self._desktop_entry()),
                 "SupportedUriSchemes": dbus.Array([], signature="s"),
                 "SupportedMimeTypes": dbus.Array([], signature="s"),
             },
@@ -217,6 +236,7 @@ class AndroidMprisPlayer(dbus.service.Object):
             changed_player["PlaybackStatus"] = dbus.String(str(new_st.get("playbackStatus") or "Stopped"))
         new_meta = (new_st.get("title"), new_st.get("artist"), new_st.get("album"))
         if new_meta != old_meta:
+            self._track_seq += 1
             changed_player["Metadata"] = self._build_metadata(new_st)
         if changed_player:
             self.PropertiesChanged(
@@ -318,20 +338,37 @@ def main() -> int:
     signal.signal(signal.SIGINT, _quit)
     signal.signal(signal.SIGTERM, _quit)
 
+    inactive_streak = [0]
+
     def _tick() -> bool:
         try:
             if not _bridge_enabled() or _native_sailfish_player_is_playing(bus):
+                inactive_streak[0] = 0
                 player.unpublish()
                 GLib.timeout_add_seconds(3, _tick)
                 return False
 
             st = _media_rpc({"cmd": "status"})
             if st.get("available") and st.get("active"):
-                player.ensure_published()
-                player.update_from_android(st)
-                delay = 2 if (st.get("playing") or _display_is_on()) else 6
+                inactive_streak[0] = 0
+                if not player._registered:
+                    # Populate state BEFORE claiming bus name so Lipstick Lockscreen
+                    # gets real Identity/PlaybackStatus/Metadata on its first GetAll!
+                    player.ensure_published(initial_state=st)
+                else:
+                    player.update_from_android(st)
+                delay = 2 if (st.get("playing") or _display_is_on()) else 5
+            elif st.get("available") and not st.get("active"):
+                inactive_streak[0] += 1
+                if inactive_streak[0] >= 3:
+                    player.unpublish()
+                delay = 3 if _display_is_on() else 6
             else:
-                player.unpublish()
+                # Transient RPC/container hiccup: keep published briefly to avoid
+                # flickering Sailfish Lockscreen media controls in pocket.
+                inactive_streak[0] += 1
+                if inactive_streak[0] >= 5:
+                    player.unpublish()
                 delay = 3 if _display_is_on() else 8
         except Exception:
             delay = 5
