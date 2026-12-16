@@ -100,6 +100,17 @@ chmod 0644 /usr/lib/systemd/user/fp5-appsupport-mediad.service /usr/lib/systemd/
 cp -a "${APP_DIR}/host/desktop/"*.desktop /usr/share/applications/
 chmod 0644 /usr/share/applications/Waydroid.desktop /usr/share/applications/fp5-appsupport.desktop /usr/share/applications/android.hardware.graphics.composer@2.1-service.desktop 2>/dev/null || true
 
+# Sailfish OS Settings -> Waydroid native Bluetooth & Media controls
+if [ -d "${APP_DIR}/host/settings" ]; then
+    mkdir -p /usr/share/waydroid/settings
+    if [ -f /usr/share/waydroid/settings/Waydroid.qml ] && [ ! -f /usr/share/waydroid/settings/Waydroid.qml.orig ]; then
+        cp -a /usr/share/waydroid/settings/Waydroid.qml /usr/share/waydroid/settings/Waydroid.qml.orig
+    fi
+    cp -a "${APP_DIR}/host/settings/Waydroid.qml" /usr/share/waydroid/settings/Waydroid.qml
+    cp -a "${APP_DIR}/host/settings/fp5_bt_settings.py" /usr/share/waydroid/settings/fp5_bt_settings.py
+    chmod 0644 /usr/share/waydroid/settings/Waydroid.qml /usr/share/waydroid/settings/fp5_bt_settings.py
+fi
+
 cp -a "${APP_DIR}/android-bridge/FP5AppSupportBridge.apk" /opt/fp5-appsupport/android/FP5AppSupportBridge.apk
 cp -a "${APP_DIR}/host/prebuilt/gpu/vulkan.adreno.so" /opt/fp5-appsupport/gpu/vulkan.adreno.so
 cp -a "${APP_DIR}/host/prebuilt/gpu/libfp5_hwc_mesa.so" /opt/fp5-appsupport/gpu/libfp5_hwc_mesa.so
