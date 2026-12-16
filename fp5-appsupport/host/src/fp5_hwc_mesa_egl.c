@@ -51,8 +51,9 @@
 #define RTLD_LAZY   0x00001
 #define RTLD_NOLOAD 0x00004
 #define PROT_READ   1
-#define MAP_SHARED 1
-#define MAP_FAILED ((void *)-1L)
+#define PROT_WRITE  2
+#define MAP_SHARED  1
+#define MAP_FAILED  ((void *)-1L)
 
 /* Linux <linux/dma-buf.h> */
 #define DMA_BUF_SYNC_READ  (1ULL << 0)
@@ -128,6 +129,11 @@ extern int pthread_cond_broadcast(bionic_cond_t *cond);
 extern int socket(int domain, int type, int protocol);
 extern int connect(int sockfd, const void *addr, uint32_t addrlen);
 extern long write(int fd, const void *buf, size_t count);
+extern long read(int fd, void *buf, size_t count);
+extern int open(const char *pathname, int flags, ...);
+extern int stat(const char *pathname, struct linux_aarch64_stat *st);
+extern int ftruncate(int fd, long length);
+extern long syscall(long number, ...);
 extern int close(int fd);
 
 static int str_eq(const char *a, const char *b) {
@@ -404,10 +410,21 @@ static void ensure_pool_init(void) {
 typedef void (*update_shm_fn_t)(void *display, struct waydroid_buffer *buf);
 static update_shm_fn_t g_orig_update_shm = 0;
 
+/* Snapshot metadata from the most recent NEON-blitted frame (used to freeze minimized covers) */
+static const uint8_t *g_last_shm_data  = 0;
+static uint32_t       g_last_shm_w     = 0;
+static uint32_t       g_last_shm_h     = 0;
+static size_t         g_last_shm_size  = 0;
+static const void    *g_wl_buffer_iface = 0;
+
 static void fp5_fast_update_shm_buffer(void *display, struct waydroid_buffer *buf) {
     if (!buf || !buf->handle || !buf->shm_data || buf->handle->numFds < 1 || buf->width == 0 || buf->height == 0) {
         if (g_orig_update_shm) g_orig_update_shm(display, buf);
         return;
+    }
+
+    if (buf->wl_buffer && !g_wl_buffer_iface) {
+        g_wl_buffer_iface = *(const void *const *)buf->wl_buffer;
     }
 
     int fd = buf->handle->data[0];
@@ -458,6 +475,13 @@ static void fp5_fast_update_shm_buffer(void *display, struct waydroid_buffer *bu
 
     struct dma_buf_sync sync_end = { DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ };
     ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync_end);
+
+    if (buf->height >= 256) {
+        g_last_shm_data = (const uint8_t *)buf->shm_data;
+        g_last_shm_w    = buf->width;
+        g_last_shm_h    = buf->height;
+        g_last_shm_size = (size_t)dst_stride_bytes * (size_t)buf->height;
+    }
 }
 
 /* Interpose gralloc_handler::gralloc_handler(display*) (C1) and forward to C2 inside hwcomposer */
@@ -736,13 +760,19 @@ static struct fp5_wl_touch_listener g_wrapped_touch = {
 };
 
 /* ============================================================================
- * 5. Sailfish OS Lipstick qt_surface_extension / qt_extended_surface close
+ * 5. Sailfish OS Lipstick Per-App Independent Wayland Window Multiplexer
+ *    (wl_shell_surface::set_class + qt_extended_surface + cover snapshots)
  * ============================================================================ */
 
-#define FP5_AF_UNIX       1
-#define FP5_SOCK_STREAM   1
-#define FP5_SOCK_NONBLOCK 0x800
-#define FP5_SOCK_CLOEXEC  0x80000
+#define FP5_AF_UNIX        1
+#define FP5_SOCK_STREAM    1
+#define FP5_SOCK_NONBLOCK  0x800
+#define FP5_SOCK_CLOEXEC   0x80000
+#define FP5_O_RDONLY       0
+#define FP5_O_CLOEXEC      0x80000
+#define FP5_SYS_MEMFD      279
+#define FP5_MFD_CLOEXEC    1
+#define FP5_MAX_APP_WINS   8
 
 struct linux_sockaddr_un {
     uint16_t sun_family;
@@ -770,6 +800,13 @@ struct fp5_wl_registry_listener {
     void (*global_remove)(void *data, void *wl_registry, uint32_t name);
 };
 
+struct fp5_wl_shell_surface_listener {
+    void (*ping)(void *data, void *shell_surface, uint32_t serial);
+    void (*configure)(void *data, void *shell_surface, uint32_t edges,
+                      int32_t width, int32_t height);
+    void (*popup_done)(void *data, void *shell_surface);
+};
+
 struct fp5_qt_extended_surface_listener {
     void (*onscreen_visibility)(void *data, void *ext_surf, int32_t visibility);
     void (*set_generic_property)(void *data, void *ext_surf, const char *name, void *value);
@@ -778,13 +815,21 @@ struct fp5_qt_extended_surface_listener {
 
 typedef int (*wl_add_listener_fn_t)(void *, void (**)(void), void *);
 typedef void (*wl_proxy_destroy_fn_t)(void *);
+typedef void (*wl_proxy_set_ud_fn_t)(void *, void *);
+typedef void (*wl_proxy_marshal_fn_t)(void *, uint32_t, ...);
 typedef void *(*wl_marshal_ctor_fn_t)(void *, uint32_t, const void *, ...);
 typedef void *(*wl_marshal_ctor_ver_fn_t)(void *, uint32_t, const void *, uint32_t, ...);
+typedef int (*wl_display_flush_fn_t)(void *);
+typedef void (*attach_buffer_fn_t)(void *ctx, struct waydroid_buffer *buf);
 
 static wl_add_listener_fn_t     g_real_wl_add_listener     = 0;
 static wl_proxy_destroy_fn_t    g_real_wl_proxy_destroy    = 0;
+static wl_proxy_set_ud_fn_t     g_real_wl_set_ud           = 0;
+static wl_proxy_marshal_fn_t    g_real_wl_marshal          = 0;
 static wl_marshal_ctor_fn_t     g_real_wl_marshal_ctor     = 0;
 static wl_marshal_ctor_ver_fn_t g_real_wl_marshal_ctor_ver = 0;
+static wl_display_flush_fn_t    g_real_wl_display_flush    = 0;
+static attach_buffer_fn_t       g_real_attach_buffer       = 0;
 
 static void *resolve_hwc_sym(const char *name) {
     void *sym = 0;
@@ -798,20 +843,111 @@ static void *resolve_hwc_sym(const char *name) {
     return sym;
 }
 
-static const struct fp5_wl_interface *kNullTypes[2] = { 0, 0 };
+static void ensure_wl_syms(void) {
+    if (!g_real_wl_add_listener)
+        g_real_wl_add_listener = (wl_add_listener_fn_t)resolve_hwc_sym("wl_proxy_add_listener");
+    if (!g_real_wl_proxy_destroy)
+        g_real_wl_proxy_destroy = (wl_proxy_destroy_fn_t)resolve_hwc_sym("wl_proxy_destroy");
+    if (!g_real_wl_set_ud)
+        g_real_wl_set_ud = (wl_proxy_set_ud_fn_t)resolve_hwc_sym("wl_proxy_set_user_data");
+    if (!g_real_wl_marshal)
+        g_real_wl_marshal = (wl_proxy_marshal_fn_t)resolve_hwc_sym("wl_proxy_marshal");
+    if (!g_real_wl_marshal_ctor)
+        g_real_wl_marshal_ctor = (wl_marshal_ctor_fn_t)resolve_hwc_sym("wl_proxy_marshal_constructor");
+    if (!g_real_wl_marshal_ctor_ver)
+        g_real_wl_marshal_ctor_ver = (wl_marshal_ctor_ver_fn_t)resolve_hwc_sym("wl_proxy_marshal_constructor_versioned");
+    if (!g_real_wl_display_flush)
+        g_real_wl_display_flush = (wl_display_flush_fn_t)resolve_hwc_sym("wl_display_flush");
+}
+
+static size_t str_len(const char *s) {
+    size_t n = 0;
+    if (!s) return 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static void str_copy(char *dst, const char *src, size_t cap) {
+    if (!dst || cap == 0) return;
+    size_t i = 0;
+    if (src) {
+        for (; i + 1 < cap && src[i]; i++) {
+            dst[i] = src[i];
+        }
+    }
+    dst[i] = '\0';
+}
+
+static uint64_t parse_u64(const char *s) {
+    uint64_t v = 0;
+    if (!s) return 0;
+    while (*s >= '0' && *s <= '9') {
+        v = v * 10ULL + (uint64_t)(*s - '0');
+        s++;
+    }
+    return v;
+}
+
+static size_t append_str(char *dst, size_t pos, size_t cap, const char *src) {
+    if (!src) return pos;
+    while (*src && pos + 1 < cap) {
+        dst[pos++] = *src++;
+    }
+    dst[pos] = '\0';
+    return pos;
+}
+
+static size_t append_u64(char *dst, size_t pos, size_t cap, uint64_t v) {
+    char tmp[24];
+    size_t n = 0;
+    if (v == 0) {
+        tmp[n++] = '0';
+    } else {
+        while (v > 0 && n < sizeof(tmp)) {
+            tmp[n++] = (char)('0' + (v % 10ULL));
+            v /= 10ULL;
+        }
+    }
+    while (n > 0 && pos + 1 < cap) {
+        dst[pos++] = tmp[--n];
+    }
+    dst[pos] = '\0';
+    return pos;
+}
+
+static void neon_copy_bytes(uint8_t *dst, const uint8_t *src, size_t n) {
+    size_t i = 0;
+    size_t n64 = n & ~(size_t)63;
+    for (; i < n64; i += 64) {
+        uint8x16_t v0 = vld1q_u8(src + i);
+        uint8x16_t v1 = vld1q_u8(src + i + 16);
+        uint8x16_t v2 = vld1q_u8(src + i + 32);
+        uint8x16_t v3 = vld1q_u8(src + i + 48);
+        vst1q_u8(dst + i, v0);
+        vst1q_u8(dst + i + 16, v1);
+        vst1q_u8(dst + i + 32, v2);
+        vst1q_u8(dst + i + 48, v3);
+    }
+    for (; i < n; i++) {
+        dst[i] = src[i];
+    }
+}
+
+/* Wayland interface descriptors */
+static const struct fp5_wl_interface *kNullTypes6[6] = { 0, 0, 0, 0, 0, 0 };
 
 static const struct fp5_wl_message kQtExtSurfaceRequests[5] = {
-    { "update_generic_property",      "sa", kNullTypes },
-    { "set_content_orientation_mask", "i",  kNullTypes },
-    { "set_window_flags",             "i",  kNullTypes },
-    { "raise",                        "",   kNullTypes },
-    { "lower",                        "",   kNullTypes },
+    { "update_generic_property",      "sa", kNullTypes6 },
+    { "set_content_orientation_mask", "i",  kNullTypes6 },
+    { "set_window_flags",             "i",  kNullTypes6 },
+    { "raise",                        "",   kNullTypes6 },
+    { "lower",                        "",   kNullTypes6 },
 };
 
 static const struct fp5_wl_message kQtExtSurfaceEvents[3] = {
-    { "onscreen_visibility",  "i",  kNullTypes },
-    { "set_generic_property", "sa", kNullTypes },
-    { "close",                "",   kNullTypes },
+    { "onscreen_visibility",  "i",  kNullTypes6 },
+    { "set_generic_property", "sa", kNullTypes6 },
+    { "close",                "",   kNullTypes6 },
 };
 
 static const struct fp5_wl_interface kQtExtSurfaceInterface = {
@@ -822,7 +958,7 @@ static const struct fp5_wl_interface kQtExtSurfaceInterface = {
 
 static const struct fp5_wl_interface *g_get_ext_types[2] = {
     &kQtExtSurfaceInterface,
-    0, /* populated with &wl_surface_interface from live wl_surface proxy */
+    0,
 };
 
 static const struct fp5_wl_message kQtSurfaceExtRequests[1] = {
@@ -835,42 +971,95 @@ static const struct fp5_wl_interface kQtSurfaceExtInterface = {
     0, 0,
 };
 
+static const struct fp5_wl_message kWlBufferRequests[1] = {
+    { "destroy", "", kNullTypes6 },
+};
+static const struct fp5_wl_message kWlBufferEvents[1] = {
+    { "release", "", kNullTypes6 },
+};
+static const struct fp5_wl_interface kFallbackWlBufferInterface = {
+    "wl_buffer", 1,
+    1, kWlBufferRequests,
+    1, kWlBufferEvents,
+};
+
+static const struct fp5_wl_interface *g_create_buf_types[6] = {
+    &kFallbackWlBufferInterface, 0, 0, 0, 0, 0
+};
+static const struct fp5_wl_message kWlShmPoolRequests[3] = {
+    { "create_buffer", "niiiiu", g_create_buf_types },
+    { "destroy",       "",       kNullTypes6 },
+    { "resize",        "i",      kNullTypes6 },
+};
+static const struct fp5_wl_interface kWlShmPoolInterface = {
+    "wl_shm_pool", 1,
+    3, kWlShmPoolRequests,
+    0, 0,
+};
+
+/* Core Wayland globals & hwcomposer window handle */
 static struct fp5_wl_registry_listener g_orig_registry;
 static void    *g_qt_surface_ext      = 0;
 static uint32_t g_qt_surface_ext_name = 0;
-static int64_t  g_last_close_req_ns   = 0;
 
-#define EXT_SLOTS 16
-struct ext_surface_slot {
-    void *wl_surface;
-    void *wl_shell_surface;
-    void *ext_surface;
+static void    *g_hwc_win             = 0;
+static void    *g_hwc_surface         = 0;
+static void    *g_hwc_shell_surf      = 0;
+static void   **g_hwc_layer_ctx       = 0;
+static int      g_hwc_unmapped        = 0;
+
+static void    *g_wl_display          = 0;
+static void    *g_wl_compositor       = 0;
+static void    *g_wl_shell            = 0;
+static void    *g_wl_shm              = 0;
+static const struct fp5_wl_interface *g_wl_surface_iface       = 0;
+static const struct fp5_wl_interface *g_wl_shell_surface_iface = 0;
+
+struct fp5_app_win {
+    int      in_use;
+    int      mapped;
+    int      want_close;
+    int      visible_state;
+    uint64_t last_used_stamp;
+    char     pkg[128];
+    char     title[128];
+    void    *wl_surface;
+    void    *wl_shell_surface;
+    void    *ext_surface;
+    /* Dedicated frozen cover snapshot buffer (detached from hwcomposer's live shm ring) */
+    int      snap_fd;
+    void    *snap_map;
+    size_t   snap_size;
+    uint32_t snap_w;
+    uint32_t snap_h;
+    void    *snap_pool;
+    void    *snap_buf;
 };
 
-static volatile int g_ext_lock = 0;
-static struct ext_surface_slot g_ext_slots[EXT_SLOTS];
+static bionic_mutex_t     g_mw_mtx;
+static int                g_mw_mtx_init        = 0;
+static struct fp5_app_win g_app_wins[FP5_MAX_APP_WINS];
+static int                g_active_slot        = -1;
+static int                g_pending_focus_slot = -1;
+static uint64_t           g_use_stamp          = 1;
+static uint64_t           g_seen_target_seq    = 0;
+static uint64_t           g_local_focus_seq    = 1000000000ULL;
+static uint64_t           g_gate_seq           = 0;
+static int64_t            g_gate_until_ns      = 0;
+static int64_t            g_last_target_mtime  = 0;
+static int64_t            g_last_target_nsec   = 0;
 
-static void ext_spin_lock(void) {
-    while (__sync_lock_test_and_set(&g_ext_lock, 1)) {
-        __asm__ volatile("yield" ::: "memory");
+static void ensure_mw_mtx(void) {
+    if (!g_mw_mtx_init) {
+        pthread_mutex_init(&g_mw_mtx, 0);
+        g_mw_mtx_init = 1;
     }
 }
 
-static void ext_spin_unlock(void) {
-    __sync_lock_release(&g_ext_lock);
-}
-
-static void notify_host_close_app(void) {
-    int64_t now_ns = real_monotonic_ns();
-    if (now_ns - g_last_close_req_ns < 250000000LL) {
-        return;
-    }
-    g_last_close_req_ns = now_ns;
-
+static void send_poke_cmd(const char *cmd) {
+    if (!cmd || !cmd[0]) return;
     int fd = socket(FP5_AF_UNIX, FP5_SOCK_STREAM | FP5_SOCK_NONBLOCK | FP5_SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        return;
-    }
+    if (fd < 0) return;
 
     static const char kSockPath[] = "/run/fp5-appsupport/poke.sock";
     struct linux_sockaddr_un addr;
@@ -882,39 +1071,536 @@ static void notify_host_close_app(void) {
     for (; i < sizeof(addr.sun_path); i++) {
         addr.sun_path[i] = '\0';
     }
-
     uint32_t addrlen = (uint32_t)(offsetof(struct linux_sockaddr_un, sun_path) + sizeof(kSockPath));
     if (connect(fd, &addr, addrlen) == 0) {
-        static const char kCmd[] = "CLOSE_APP\n";
-        (void)write(fd, kCmd, sizeof(kCmd) - 1);
+        (void)write(fd, cmd, str_len(cmd));
     }
     close(fd);
 }
 
-static void fp5_ext_onscreen_visibility(void *data, void *ext_surf, int32_t visibility) {
-    (void)data;
-    (void)ext_surf;
-    (void)visibility;
+static int read_small_file(const char *path, char *buf, size_t cap) {
+    int fd = open(path, FP5_O_RDONLY | FP5_O_CLOEXEC);
+    if (fd < 0) return 0;
+    long n = read(fd, buf, cap - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    return 1;
 }
 
-static void fp5_ext_set_generic_property(void *data, void *ext_surf, const char *name, void *value) {
-    (void)data;
-    (void)ext_surf;
-    (void)name;
-    (void)value;
+static int parse_target_app(char *pkg_out, size_t pkg_cap,
+                            char *title_out, size_t title_cap,
+                            uint64_t *seq_out) {
+    char raw[320];
+    if (!read_small_file("/run/fp5-appsupport/target_app", raw, sizeof(raw))) {
+        return 0;
+    }
+    /* Format: pkg\ttitle\tseq\n */
+    size_t i = 0, p = 0;
+    while (raw[i] && raw[i] != '\t' && raw[i] != '\n' && raw[i] != '\r') {
+        if (p + 1 < pkg_cap) pkg_out[p++] = raw[i];
+        i++;
+    }
+    pkg_out[p] = '\0';
+    if (p == 0) return 0;
+    if (raw[i] == '\t') i++;
+
+    size_t t = 0;
+    while (raw[i] && raw[i] != '\t' && raw[i] != '\n' && raw[i] != '\r') {
+        if (t + 1 < title_cap) title_out[t++] = raw[i];
+        i++;
+    }
+    title_out[t] = '\0';
+    if (t == 0) str_copy(title_out, pkg_out, title_cap);
+    if (raw[i] == '\t') i++;
+
+    *seq_out = parse_u64(raw + i);
+    return 1;
 }
 
-static void fp5_ext_close(void *data, void *ext_surf) {
-    (void)data;
-    (void)ext_surf;
-    notify_host_close_app();
+static int check_ready_seq(uint64_t want_seq) {
+    char raw[256];
+    if (!read_small_file("/run/fp5-appsupport/ready_app", raw, sizeof(raw))) {
+        return 0;
+    }
+    size_t i = 0;
+    while (raw[i] && raw[i] != '\t' && raw[i] != '\n') i++;
+    if (raw[i] != '\t') return 0;
+    uint64_t got = parse_u64(raw + i + 1);
+    return got == want_seq;
 }
 
-static struct fp5_qt_extended_surface_listener g_ext_surface_listener = {
-    fp5_ext_onscreen_visibility,
-    fp5_ext_set_generic_property,
-    fp5_ext_close,
+static void free_app_snapshot_locked(struct fp5_app_win *w) {
+    if (w->snap_buf && g_real_wl_marshal && g_real_wl_proxy_destroy) {
+        g_real_wl_marshal(w->snap_buf, 0U); /* wl_buffer::destroy */
+        g_real_wl_proxy_destroy(w->snap_buf);
+    }
+    w->snap_buf = 0;
+    if (w->snap_pool && g_real_wl_marshal && g_real_wl_proxy_destroy) {
+        g_real_wl_marshal(w->snap_pool, 1U); /* wl_shm_pool::destroy */
+        g_real_wl_proxy_destroy(w->snap_pool);
+    }
+    w->snap_pool = 0;
+    if (w->snap_map && w->snap_size > 0) {
+        munmap(w->snap_map, w->snap_size);
+    }
+    w->snap_map = 0;
+    w->snap_size = 0;
+    w->snap_w = 0;
+    w->snap_h = 0;
+    if (w->snap_fd >= 0) {
+        close(w->snap_fd);
+        w->snap_fd = -1;
+    }
+}
+
+static void snapshot_app_win_locked(int slot) {
+    if (slot < 0 || slot >= FP5_MAX_APP_WINS) return;
+    struct fp5_app_win *w = &g_app_wins[slot];
+    if (!w->in_use || !w->mapped || w->want_close || !w->wl_surface) return;
+    if (!g_last_shm_data || g_last_shm_w == 0 || g_last_shm_h == 0 || g_last_shm_size == 0) return;
+    if (!g_wl_shm || !g_real_wl_marshal_ctor || !g_real_wl_marshal) return;
+
+    uint32_t width = g_last_shm_w;
+    uint32_t height = g_last_shm_h;
+    size_t sz = g_last_shm_size;
+
+    if (!w->snap_buf || w->snap_w != width || w->snap_h != height || w->snap_size != sz) {
+        free_app_snapshot_locked(w);
+        int fd = (int)syscall(FP5_SYS_MEMFD, "fp5_snap", FP5_MFD_CLOEXEC);
+        if (fd < 0) return;
+        if (ftruncate(fd, (long)sz) != 0) {
+            close(fd);
+            return;
+        }
+        void *map = mmap(0, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (map == MAP_FAILED) {
+            close(fd);
+            return;
+        }
+        const struct fp5_wl_interface *buf_iface =
+            g_wl_buffer_iface ? (const struct fp5_wl_interface *)g_wl_buffer_iface : &kFallbackWlBufferInterface;
+        g_create_buf_types[0] = buf_iface;
+
+        void *pool = g_real_wl_marshal_ctor(
+            g_wl_shm, 0U, &kWlShmPoolInterface, (void *)0, fd, (int32_t)sz);
+        if (!pool) {
+            munmap(map, sz);
+            close(fd);
+            return;
+        }
+        void *sbuf = g_real_wl_marshal_ctor(
+            pool, 0U, buf_iface, (void *)0,
+            (int32_t)0, (int32_t)width, (int32_t)height, (int32_t)(width * 4U), (uint32_t)1U /* XRGB8888 */);
+        if (!sbuf) {
+            g_real_wl_marshal(pool, 1U);
+            g_real_wl_proxy_destroy(pool);
+            munmap(map, sz);
+            close(fd);
+            return;
+        }
+        w->snap_fd = fd;
+        w->snap_map = map;
+        w->snap_size = sz;
+        w->snap_w = width;
+        w->snap_h = height;
+        w->snap_pool = pool;
+        w->snap_buf = sbuf;
+    }
+
+    neon_copy_bytes((uint8_t *)w->snap_map, g_last_shm_data, sz);
+    g_real_wl_marshal(w->wl_surface, 1U /* attach */, w->snap_buf, (int32_t)0, (int32_t)0);
+    g_real_wl_marshal(w->wl_surface, 2U /* damage */, (int32_t)0, (int32_t)0, (int32_t)width, (int32_t)height);
+    g_real_wl_marshal(w->wl_surface, 6U /* commit */);
+    if (g_wl_display && g_real_wl_display_flush) {
+        g_real_wl_display_flush(g_wl_display);
+    }
+}
+
+static void destroy_app_win_locked(int slot) {
+    if (slot < 0 || slot >= FP5_MAX_APP_WINS) return;
+    struct fp5_app_win *w = &g_app_wins[slot];
+    if (!w->in_use) return;
+
+    if (g_hwc_layer_ctx && *g_hwc_layer_ctx == w->wl_surface) {
+        *g_hwc_layer_ctx = g_hwc_surface;
+    }
+    if (w->ext_surface && g_real_wl_proxy_destroy) {
+        g_real_wl_proxy_destroy(w->ext_surface);
+    }
+    w->ext_surface = 0;
+
+    if (w->wl_shell_surface && g_real_wl_proxy_destroy) {
+        g_real_wl_proxy_destroy(w->wl_shell_surface);
+    }
+    w->wl_shell_surface = 0;
+
+    if (w->wl_surface) {
+        if (g_real_wl_set_ud) g_real_wl_set_ud(w->wl_surface, 0);
+        if (g_real_wl_marshal) g_real_wl_marshal(w->wl_surface, 0U /* destroy */);
+        if (g_real_wl_proxy_destroy) g_real_wl_proxy_destroy(w->wl_surface);
+    }
+    w->wl_surface = 0;
+
+    free_app_snapshot_locked(w);
+
+    w->in_use = 0;
+    w->mapped = 0;
+    w->want_close = 0;
+    w->visible_state = 0;
+    w->pkg[0] = '\0';
+    w->title[0] = '\0';
+
+    if (g_active_slot == slot) {
+        g_active_slot = -1;
+    }
+    if (g_pending_focus_slot == slot) {
+        g_pending_focus_slot = -1;
+    }
+    if (g_wl_display && g_real_wl_display_flush) {
+        g_real_wl_display_flush(g_wl_display);
+    }
+}
+
+static void fp5_app_shell_ping(void *data, void *shell_surface, uint32_t serial) {
+    (void)data;
+    if (g_real_wl_marshal && shell_surface) {
+        g_real_wl_marshal(shell_surface, 0U /* pong */, serial);
+        if (g_wl_display && g_real_wl_display_flush) {
+            g_real_wl_display_flush(g_wl_display);
+        }
+    }
+}
+
+static void fp5_app_shell_configure(void *data, void *shell_surface, uint32_t edges,
+                                    int32_t width, int32_t height) {
+    (void)data; (void)shell_surface; (void)edges; (void)width; (void)height;
+}
+
+static void fp5_app_shell_popup_done(void *data, void *shell_surface) {
+    (void)data; (void)shell_surface;
+}
+
+static struct fp5_wl_shell_surface_listener g_app_shell_listener = {
+    fp5_app_shell_ping,
+    fp5_app_shell_configure,
+    fp5_app_shell_popup_done,
 };
+
+static void fp5_app_ext_visibility(void *data, void *ext_surf, int32_t visibility) {
+    (void)ext_surf;
+    int slot = (int)(uintptr_t)data;
+    if (slot < 0 || slot >= FP5_MAX_APP_WINS) return;
+
+    char cmd[200];
+    cmd[0] = '\0';
+
+    ensure_mw_mtx();
+    pthread_mutex_lock(&g_mw_mtx);
+    struct fp5_app_win *w = &g_app_wins[slot];
+    if (w->in_use && !w->want_close) {
+        w->visible_state = visibility;
+        /* QtQuick.Window.FullScreen == 5: user tapped this card in Sailfish OS Switcher */
+        if (visibility == 5 && slot != g_active_slot) {
+            g_pending_focus_slot = slot;
+            uint64_t seq = ++g_local_focus_seq;
+            g_gate_seq = seq;
+            g_gate_until_ns = real_monotonic_ns() + 450000000LL;
+            size_t pos = 0;
+            pos = append_str(cmd, pos, sizeof(cmd), "FOCUS_APP ");
+            pos = append_str(cmd, pos, sizeof(cmd), w->pkg);
+            pos = append_str(cmd, pos, sizeof(cmd), " ");
+            pos = append_u64(cmd, pos, sizeof(cmd), seq);
+            (void)append_str(cmd, pos, sizeof(cmd), "\n");
+        }
+    }
+    pthread_mutex_unlock(&g_mw_mtx);
+
+    if (cmd[0]) {
+        send_poke_cmd(cmd);
+    }
+}
+
+static void fp5_app_ext_generic_prop(void *data, void *ext_surf, const char *name, void *value) {
+    (void)data; (void)ext_surf; (void)name; (void)value;
+}
+
+static void fp5_app_ext_close(void *data, void *ext_surf) {
+    (void)ext_surf;
+    int slot = (int)(uintptr_t)data;
+    if (slot < 0 || slot >= FP5_MAX_APP_WINS) return;
+
+    char cmd[200];
+    cmd[0] = '\0';
+
+    ensure_mw_mtx();
+    pthread_mutex_lock(&g_mw_mtx);
+    struct fp5_app_win *w = &g_app_wins[slot];
+    if (w->in_use && !w->want_close) {
+        w->want_close = 1;
+        uint64_t remaining = 0;
+        int best_rem = -1;
+        uint64_t best_stamp = 0;
+        for (int i = 0; i < FP5_MAX_APP_WINS; i++) {
+            if (g_app_wins[i].in_use && !g_app_wins[i].want_close) {
+                remaining++;
+                if (g_app_wins[i].last_used_stamp >= best_stamp) {
+                    best_stamp = g_app_wins[i].last_used_stamp;
+                    best_rem = i;
+                }
+            }
+        }
+        size_t pos = 0;
+        pos = append_str(cmd, pos, sizeof(cmd), "CLOSE_APP ");
+        pos = append_str(cmd, pos, sizeof(cmd), w->pkg);
+        pos = append_str(cmd, pos, sizeof(cmd), " ");
+        pos = append_u64(cmd, pos, sizeof(cmd), remaining);
+        if (best_rem >= 0) {
+            pos = append_str(cmd, pos, sizeof(cmd), " ");
+            pos = append_str(cmd, pos, sizeof(cmd), g_app_wins[best_rem].pkg);
+        }
+        (void)append_str(cmd, pos, sizeof(cmd), "\n");
+    }
+    pthread_mutex_unlock(&g_mw_mtx);
+
+    if (cmd[0]) {
+        send_poke_cmd(cmd);
+    }
+}
+
+static struct fp5_qt_extended_surface_listener g_app_ext_listener = {
+    fp5_app_ext_visibility,
+    fp5_app_ext_generic_prop,
+    fp5_app_ext_close,
+};
+
+static int find_or_create_app_win_locked(const char *pkg, const char *title, int *was_existing) {
+    if (was_existing) *was_existing = 0;
+    if (!pkg || !pkg[0]) return -1;
+
+    for (int i = 0; i < FP5_MAX_APP_WINS; i++) {
+        if (g_app_wins[i].in_use && !g_app_wins[i].want_close && str_eq(g_app_wins[i].pkg, pkg)) {
+            if (was_existing) *was_existing = 1;
+            g_app_wins[i].last_used_stamp = ++g_use_stamp;
+            return i;
+        }
+    }
+
+    if (!g_wl_compositor || !g_wl_shell || !g_wl_surface_iface || !g_wl_shell_surface_iface ||
+        !g_real_wl_marshal_ctor || !g_real_wl_marshal || !g_real_wl_add_listener) {
+        return -1;
+    }
+
+    int slot = -1;
+    for (int i = 0; i < FP5_MAX_APP_WINS; i++) {
+        if (!g_app_wins[i].in_use) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        /* Evict oldest inactive slot */
+        uint64_t oldest = ~0ULL;
+        for (int i = 0; i < FP5_MAX_APP_WINS; i++) {
+            if (i != g_active_slot && g_app_wins[i].last_used_stamp < oldest) {
+                oldest = g_app_wins[i].last_used_stamp;
+                slot = i;
+            }
+        }
+        if (slot < 0) slot = 0;
+        destroy_app_win_locked(slot);
+    }
+
+    void *surf = g_real_wl_marshal_ctor(g_wl_compositor, 0U /* create_surface */, g_wl_surface_iface, (void *)0);
+    if (!surf) return -1;
+    if (g_real_wl_set_ud && g_hwc_win) {
+        g_real_wl_set_ud(surf, g_hwc_win);
+    }
+
+    void *shell_surf = g_real_wl_marshal_ctor(
+        g_wl_shell, 0U /* get_shell_surface */, g_wl_shell_surface_iface, (void *)0, surf);
+    if (!shell_surf) {
+        g_real_wl_marshal(surf, 0U);
+        g_real_wl_proxy_destroy(surf);
+        return -1;
+    }
+
+    g_real_wl_add_listener(shell_surf, (void (**)(void))&g_app_shell_listener, (void *)(uintptr_t)slot);
+    g_real_wl_marshal(shell_surf, 3U /* set_toplevel */);
+    g_real_wl_marshal(shell_surf, 8U /* set_title */, (title && title[0]) ? title : pkg);
+    g_real_wl_marshal(shell_surf, 9U /* set_class */, pkg);
+
+    void *ext_surf = 0;
+    if (g_qt_surface_ext) {
+        g_get_ext_types[1] = g_wl_surface_iface;
+        ext_surf = g_real_wl_marshal_ctor(
+            g_qt_surface_ext, 0U /* get_extended_surface */, &kQtExtSurfaceInterface, (void *)0, surf);
+        if (ext_surf) {
+            g_real_wl_add_listener(ext_surf, (void (**)(void))&g_app_ext_listener, (void *)(uintptr_t)slot);
+        }
+    }
+
+    g_real_wl_marshal(surf, 6U /* commit */);
+    if (g_wl_display && g_real_wl_display_flush) {
+        g_real_wl_display_flush(g_wl_display);
+    }
+
+    struct fp5_app_win *w = &g_app_wins[slot];
+    w->in_use = 1;
+    w->mapped = 0;
+    w->want_close = 0;
+    w->visible_state = 5;
+    w->last_used_stamp = ++g_use_stamp;
+    str_copy(w->pkg, pkg, sizeof(w->pkg));
+    str_copy(w->title, (title && title[0]) ? title : pkg, sizeof(w->title));
+    w->wl_surface = surf;
+    w->wl_shell_surface = shell_surf;
+    w->ext_surface = ext_surf;
+    w->snap_fd = -1;
+    w->snap_map = 0;
+    w->snap_size = 0;
+    w->snap_w = 0;
+    w->snap_h = 0;
+    w->snap_pool = 0;
+    w->snap_buf = 0;
+
+    return slot;
+}
+
+static void poll_target_app_locked(void) {
+    struct linux_aarch64_stat st;
+    if (stat("/run/fp5-appsupport/target_app", &st) != 0) {
+        return;
+    }
+    if (st.st_mtime_sec == g_last_target_mtime && st.st_mtime_nsec == g_last_target_nsec) {
+        return;
+    }
+
+    char pkg[128];
+    char title[128];
+    uint64_t seq = 0;
+    if (!parse_target_app(pkg, sizeof(pkg), title, sizeof(title), &seq)) {
+        return;
+    }
+    g_last_target_mtime = st.st_mtime_sec;
+    g_last_target_nsec = st.st_mtime_nsec;
+
+    if (seq != 0 && seq == g_seen_target_seq) {
+        return;
+    }
+    g_seen_target_seq = seq;
+
+    int was_existing = 0;
+    int prev_slot = g_active_slot;
+    int slot = find_or_create_app_win_locked(pkg, title, &was_existing);
+    if (slot < 0) return;
+
+    if (prev_slot >= 0 && prev_slot != slot) {
+        snapshot_app_win_locked(prev_slot);
+    }
+    g_active_slot = slot;
+    g_pending_focus_slot = -1;
+
+    if (was_existing && g_app_wins[slot].ext_surface && g_real_wl_marshal) {
+        g_real_wl_marshal(g_app_wins[slot].ext_surface, 3U /* qt_extended_surface::raise */);
+        if (g_wl_display && g_real_wl_display_flush) {
+            g_real_wl_display_flush(g_wl_display);
+        }
+    }
+
+    if (seq != 0 && !check_ready_seq(seq)) {
+        g_gate_seq = seq;
+        g_gate_until_ns = real_monotonic_ns() + 650000000LL;
+    } else {
+        g_gate_seq = 0;
+    }
+}
+
+/* Interpose surface_context::attach_buffer(buffer&) on HWC render thread */
+void _ZN15surface_context13attach_bufferER6buffer(void *ctx, struct waydroid_buffer *buf) {
+    if (!g_real_attach_buffer) {
+        g_real_attach_buffer = (attach_buffer_fn_t)resolve_hwc_sym("_ZN15surface_context13attach_bufferER6buffer");
+    }
+    if (!g_real_attach_buffer) return;
+    if (!ctx || !buf) {
+        g_real_attach_buffer(ctx, buf);
+        return;
+    }
+
+    ensure_wl_syms();
+    ensure_mw_mtx();
+    pthread_mutex_lock(&g_mw_mtx);
+
+    void **surf_slot = (void **)ctx;
+    void *cur = *surf_slot;
+    int is_managed = (g_hwc_surface != 0 && cur == g_hwc_surface);
+    if (!is_managed && cur) {
+        for (int i = 0; i < FP5_MAX_APP_WINS; i++) {
+            if (g_app_wins[i].in_use && g_app_wins[i].wl_surface == cur) {
+                is_managed = 1;
+                break;
+            }
+        }
+    }
+
+    if (!is_managed) {
+        pthread_mutex_unlock(&g_mw_mtx);
+        g_real_attach_buffer(ctx, buf);
+        return;
+    }
+
+    g_hwc_layer_ctx = surf_slot;
+
+    /* 1. Safely destroy any cards closed by Sailfish OS Lipstick on the HWC thread */
+    for (int i = 0; i < FP5_MAX_APP_WINS; i++) {
+        if (g_app_wins[i].in_use && g_app_wins[i].want_close) {
+            destroy_app_win_locked(i);
+        }
+    }
+
+    /* 2. Apply pending switcher card focus request */
+    if (g_pending_focus_slot >= 0) {
+        int tgt = g_pending_focus_slot;
+        g_pending_focus_slot = -1;
+        if (tgt < FP5_MAX_APP_WINS && g_app_wins[tgt].in_use && !g_app_wins[tgt].want_close && tgt != g_active_slot) {
+            if (g_active_slot >= 0) {
+                snapshot_app_win_locked(g_active_slot);
+            }
+            g_active_slot = tgt;
+            g_app_wins[tgt].last_used_stamp = ++g_use_stamp;
+        }
+    }
+
+    /* 3. Poll for new OPEN_APP target_app launch */
+    poll_target_app_locked();
+
+    /* 4. Unmap hwcomposer's dummy calibration surface once our real per-app card is active */
+    if (!g_hwc_unmapped && g_active_slot >= 0 && g_hwc_surface && g_real_wl_marshal) {
+        g_real_wl_marshal(g_hwc_surface, 1U /* attach */, (void *)0, (int32_t)0, (int32_t)0);
+        g_real_wl_marshal(g_hwc_surface, 6U /* commit */);
+        g_hwc_unmapped = 1;
+    }
+
+    /* 5. Check brief transition gate so outgoing app never flashes on incoming card */
+    if (g_gate_seq != 0) {
+        if (check_ready_seq(g_gate_seq) || real_monotonic_ns() >= g_gate_until_ns) {
+            g_gate_seq = 0;
+        }
+    }
+
+    if (g_active_slot < 0 || !g_app_wins[g_active_slot].in_use || g_gate_seq != 0) {
+        /* Route damage+commit to unmapped dummy surface (harmless no-op) */
+        *surf_slot = g_hwc_surface;
+        pthread_mutex_unlock(&g_mw_mtx);
+        return;
+    }
+
+    *surf_slot = g_app_wins[g_active_slot].wl_surface;
+    g_app_wins[g_active_slot].mapped = 1;
+    pthread_mutex_unlock(&g_mw_mtx);
+
+    g_real_attach_buffer(ctx, buf);
+}
 
 static void fp5_registry_global(void *data, void *wl_registry, uint32_t name,
                                 const char *interface, uint32_t version) {
@@ -922,10 +1608,7 @@ static void fp5_registry_global(void *data, void *wl_registry, uint32_t name,
         g_orig_registry.global(data, wl_registry, name, interface, version);
     }
     if (interface && str_eq(interface, "qt_surface_extension") && !g_qt_surface_ext) {
-        if (!g_real_wl_marshal_ctor_ver) {
-            g_real_wl_marshal_ctor_ver = (wl_marshal_ctor_ver_fn_t)resolve_hwc_sym(
-                "wl_proxy_marshal_constructor_versioned");
-        }
+        ensure_wl_syms();
         if (g_real_wl_marshal_ctor_ver) {
             uint32_t ver = (version >= 1U) ? 1U : version;
             g_qt_surface_ext = g_real_wl_marshal_ctor_ver(
@@ -951,93 +1634,91 @@ static struct fp5_wl_registry_listener g_wrapped_registry = {
     fp5_registry_global_remove,
 };
 
-static void attach_qt_extended_surface(void *wl_shell_surf, void *win_data) {
-    if (!g_qt_surface_ext || !wl_shell_surf || !win_data) {
-        return;
-    }
+static void register_hwc_window(void *wl_shell_surf, void *win_data) {
+    if (!wl_shell_surf || !win_data) return;
     /* Waydroid struct window layout (verified in hwcomposer.waydroid.so):
+     *   [0] (+0x00) = struct display *
      *   [1] (+0x08) = wl_shell_surface *
      *   [5] (+0x28) = wl_surface *
-     * Validate both pointer match and wl_surface interface name before use. */
+     * Waydroid struct display layout:
+     *   [1] (+0x08) = wl_display *
+     *   [3] (+0x18) = wl_compositor *
+     *   [6] (+0x30) = wl_shell *
+     *   [7] (+0x38) = wl_shm *
+     */
     void **w = (void **)win_data;
-    if (w[1] != wl_shell_surf || !w[5]) {
-        return;
-    }
+    if (w[1] != wl_shell_surf || !w[5] || !w[0]) return;
     void *wl_surf = w[5];
-    const struct fp5_wl_interface *surf_iface = *(const struct fp5_wl_interface **)wl_surf;
-    if (!surf_iface || !surf_iface->name || !str_eq(surf_iface->name, "wl_surface")) {
-        return;
+    const struct fp5_wl_interface *s_iface = *(const struct fp5_wl_interface **)wl_surf;
+    const struct fp5_wl_interface *ss_iface = *(const struct fp5_wl_interface **)wl_shell_surf;
+    if (!s_iface || !s_iface->name || !str_eq(s_iface->name, "wl_surface")) return;
+    if (!ss_iface || !ss_iface->name || !str_eq(ss_iface->name, "wl_shell_surface")) return;
+
+    void **disp = (void **)w[0];
+    void *comp = disp[3];
+    void *shell = disp[6];
+    void *shm = disp[7];
+    if (comp) {
+        const struct fp5_wl_interface *ci = *(const struct fp5_wl_interface **)comp;
+        if (!ci || !ci->name || !str_eq(ci->name, "wl_compositor")) comp = 0;
+    }
+    if (shell) {
+        const struct fp5_wl_interface *si = *(const struct fp5_wl_interface **)shell;
+        if (!si || !si->name || !str_eq(si->name, "wl_shell")) shell = 0;
+    }
+    if (shm) {
+        const struct fp5_wl_interface *mi = *(const struct fp5_wl_interface **)shm;
+        if (!mi || !mi->name || !str_eq(mi->name, "wl_shm")) shm = 0;
     }
 
-    if (!g_real_wl_marshal_ctor) {
-        g_real_wl_marshal_ctor = (wl_marshal_ctor_fn_t)resolve_hwc_sym("wl_proxy_marshal_constructor");
-    }
-    if (!g_real_wl_marshal_ctor || !g_real_wl_add_listener) {
-        return;
-    }
-
-    g_get_ext_types[1] = surf_iface;
-    void *ext_surf = g_real_wl_marshal_ctor(
-        g_qt_surface_ext, 0U, &kQtExtSurfaceInterface, (void *)0, wl_surf);
-    if (!ext_surf) {
-        return;
-    }
-
-    g_real_wl_add_listener(ext_surf, (void (**)(void))&g_ext_surface_listener, wl_surf);
-
-    void *old_ext = 0;
-    ext_spin_lock();
-    int slot = -1;
-    for (int i = 0; i < EXT_SLOTS; i++) {
-        if (g_ext_slots[i].wl_surface == wl_surf || g_ext_slots[i].wl_shell_surface == wl_shell_surf) {
-            old_ext = g_ext_slots[i].ext_surface;
-            slot = i;
-            break;
-        }
-        if (slot < 0 && !g_ext_slots[i].ext_surface) {
-            slot = i;
-        }
-    }
-    if (slot < 0) {
-        slot = 0;
-        old_ext = g_ext_slots[0].ext_surface;
-    }
-    g_ext_slots[slot].wl_surface = wl_surf;
-    g_ext_slots[slot].wl_shell_surface = wl_shell_surf;
-    g_ext_slots[slot].ext_surface = ext_surf;
-    ext_spin_unlock();
-
-    if (old_ext) {
-        if (!g_real_wl_proxy_destroy) {
-            g_real_wl_proxy_destroy = (wl_proxy_destroy_fn_t)resolve_hwc_sym("wl_proxy_destroy");
-        }
-        if (g_real_wl_proxy_destroy) {
-            g_real_wl_proxy_destroy(old_ext);
-        }
-    }
+    ensure_mw_mtx();
+    pthread_mutex_lock(&g_mw_mtx);
+    g_hwc_win = win_data;
+    g_hwc_surface = wl_surf;
+    g_hwc_shell_surf = wl_shell_surf;
+    g_hwc_layer_ctx = 0;
+    g_hwc_unmapped = 0;
+    g_wl_display = disp[1];
+    if (comp) g_wl_compositor = comp;
+    if (shell) g_wl_shell = shell;
+    if (shm) g_wl_shm = shm;
+    g_wl_surface_iface = s_iface;
+    g_wl_shell_surface_iface = ss_iface;
+    g_last_target_mtime = 0;
+    g_last_target_nsec = 0;
+    g_seen_target_seq = 0;
+    pthread_mutex_unlock(&g_mw_mtx);
 }
 
 void wl_proxy_destroy(void *proxy) {
-    if (!g_real_wl_proxy_destroy) {
-        g_real_wl_proxy_destroy = (wl_proxy_destroy_fn_t)resolve_hwc_sym("wl_proxy_destroy");
-    }
-    if (proxy) {
-        void *ext_to_free = 0;
-        ext_spin_lock();
-        for (int i = 0; i < EXT_SLOTS; i++) {
-            if (g_ext_slots[i].ext_surface &&
-                (g_ext_slots[i].wl_surface == proxy || g_ext_slots[i].wl_shell_surface == proxy)) {
-                ext_to_free = g_ext_slots[i].ext_surface;
-                g_ext_slots[i].wl_surface = 0;
-                g_ext_slots[i].wl_shell_surface = 0;
-                g_ext_slots[i].ext_surface = 0;
-                break;
+    ensure_wl_syms();
+    if (proxy && g_hwc_shell_surf && (proxy == g_hwc_shell_surf || proxy == g_hwc_surface)) {
+        ensure_mw_mtx();
+        pthread_mutex_lock(&g_mw_mtx);
+        if (g_hwc_layer_ctx && g_hwc_surface) {
+            *g_hwc_layer_ctx = g_hwc_surface;
+        }
+        if (g_hwc_win && g_hwc_surface) {
+            ((void **)g_hwc_win)[5] = g_hwc_surface;
+        }
+        for (int i = 0; i < FP5_MAX_APP_WINS; i++) {
+            if (g_app_wins[i].in_use) {
+                destroy_app_win_locked(i);
             }
         }
-        ext_spin_unlock();
-        if (ext_to_free && g_real_wl_proxy_destroy) {
-            g_real_wl_proxy_destroy(ext_to_free);
+        if (proxy == g_hwc_shell_surf) {
+            g_hwc_shell_surf = 0;
         }
+        if (proxy == g_hwc_surface) {
+            g_hwc_surface = 0;
+            g_hwc_win = 0;
+            g_hwc_layer_ctx = 0;
+            g_hwc_unmapped = 0;
+        }
+        g_active_slot = -1;
+        g_pending_focus_slot = -1;
+        g_gate_seq = 0;
+        pthread_mutex_unlock(&g_mw_mtx);
     }
     if (g_real_wl_proxy_destroy) {
         g_real_wl_proxy_destroy(proxy);
@@ -1045,9 +1726,7 @@ void wl_proxy_destroy(void *proxy) {
 }
 
 int wl_proxy_add_listener(void *proxy, void (**implementation)(void), void *data) {
-    if (!g_real_wl_add_listener) {
-        g_real_wl_add_listener = (wl_add_listener_fn_t)resolve_hwc_sym("wl_proxy_add_listener");
-    }
+    ensure_wl_syms();
     if (!g_real_wl_add_listener) {
         return -1;
     }
@@ -1070,7 +1749,7 @@ int wl_proxy_add_listener(void *proxy, void (**implementation)(void), void *data
             if (str_eq(iface[0], "wl_shell_surface")) {
                 int ret = g_real_wl_add_listener(proxy, implementation, data);
                 if (ret == 0) {
-                    attach_qt_extended_surface(proxy, data);
+                    register_hwc_window(proxy, data);
                 }
                 return ret;
             }

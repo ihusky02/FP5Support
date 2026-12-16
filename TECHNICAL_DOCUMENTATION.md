@@ -150,9 +150,9 @@ Although the Adreno 643L GPU renders Android frames in about one millisecond via
 
 Attempting to lower Android's display resolution to reduce that copy size does not work reliably under Lipstick: because Lipstick lacks Wayland viewport scaling and expects buffers matching the physical display size, forcing a smaller resolution causes Android's hardware composer to fail and prevents Android windows from appearing. Keep the container at the native display resolution.
 
-### Full-Screen Presentation Instead of Freeform Multi-Window Cards
+### Independent Per-App Cards via Wayland Multiplexing (No Freeform Subsurfaces)
 
-Lipstick does not reliably map Waydroid's freeform multi-window surfaces. Android therefore operates in full-screen presentation mode. Individual Android apps still appear as separate native icons in the Sailfish launcher and open directly into the chosen app, but inside the Sailfish multitasking switcher they share the Android runtime window rather than appearing as independent freeform cards.
+Sailfish OS's Lipstick compositor does not expose `wl_subcompositor`, so Waydroid's stock freeform `multi_windows` mode cannot be used directly. Instead, `libfp5_hwc_mesa.so` keeps SurfaceFlinger's fast single-buffer GPU composition pipeline and multiplexes it across dedicated per-application Sailfish OS Wayland windows (`wl_surface` + `wl_shell_surface` + `qt_extended_surface`). Each open Android app therefore gets its own independent card, icon, title, and frozen screenshot cover in the Sailfish multitasking switcher without requiring `wl_subcompositor` (see Section 9 for details).
 
 ### Keep Android Auto-Rotation Disabled
 
@@ -240,3 +240,19 @@ Users occasionally experienced sudden, runaway scroll flings after barely brushi
 Closing an Android app card in Sailfish OS previously left video or music audio playing in the background. Sailfish OS's Lipstick compositor does not implement the `xdg_wm_base` shell protocol (`xdg_toplevel::close`); instead, it closes windows through `qt_surface_extension` (`qt_extended_surface::close`). Because Waydroid's `hwcomposer` never bound `qt_surface_extension`, Lipstick removed the card visually without ever notifying Android that the window had been closed.
 
 `libfp5_hwc_mesa.so` now binds `qt_surface_extension`, attaches a `qt_extended_surface` object to each Waydroid window, and cleans it up automatically when the window is destroyed. When you close an Android app in Sailfish OS—either with the `X` button in the multitasking switcher or with the top-edge close gesture—Lipstick delivers `qt_extended_surface::close`, which immediately signals `fp5-appsupport-notifd` (`CLOSE_APP`). The daemon closes the Wayland surface cleanly, dispatches media stop, returns Android to Home, and stops the closed app (and any user app actively playing media) using Android 13's `cmd activity stop-app`. Unlike `force-stop`, `stop-app` halts all activities, foreground services, and audio playback immediately without marking the app as permanently stopped, so messaging apps like WhatsApp still receive push notifications normally. Minimizing an Android app to the Sailfish switcher continues to leave it running in the background if you want music to keep playing.
+
+---
+
+## 9. Independent Multi-App Android Cards in Sailfish OS (December 16, 2026)
+
+### Per-App Wayland Window Multiplexer (`libfp5_hwc_mesa.so`)
+
+Previously, all Android apps shared a single Sailfish OS switcher card because Sailfish OS Lipstick lacks `wl_subcompositor`, which Waydroid's stock `multi_windows` mode requires. Starting with `v0.1.3`, `libfp5_hwc_mesa.so` implements a lightweight per-application Wayland window multiplexer directly on top of our hardware-accelerated compositing pipeline—allowing multiple Android apps (up to 8 at once) to run as completely independent cards in the Sailfish OS multitasking switcher.
+
+Whenever you launch a new Android app from the Sailfish app grid, the shim creates a dedicated `wl_surface`, `wl_shell_surface`, and `qt_extended_surface` for that package, setting its Wayland class (`wl_shell_surface::set_class`) to the Android package name and its window title to the app's display name. Before switching frames to the newly opened app, the shim copies the outgoing app's last rendered frame into a dedicated `wl_shm` snapshot buffer using ARMv8 NEON so the minimized card keeps its own frozen screenshot instead of being overwritten. A brief transition gate prevents the previous app from flashing on the incoming card while Android brings the requested activity to the front.
+
+### Native Lipstick Matching, Focus Switching, and Selective App Closing
+
+Each generated Android `.desktop` launcher (`fp5-appsupport-launcher-sync`) now includes `X-apkd-packageName` and `StartupWMClass` matching the app's Wayland class name. Sailfish OS Lipstick natively maps every Android icon to its own switcher card, eliminating cross-app icon confusion and preventing unrelated apps from animating or popping up during launch.
+
+Tapping a minimized Android card in the Sailfish switcher triggers `qt_extended_surface::onscreen_visibility(FullScreen)`, which signals `fp5-appsupport-notifd` (`FOCUS_APP`) to resume that exact Android task cleanly where you left off. Closing a single card (`X` or top-edge swipe) destroys only that card's Wayland surface and stops only that package via `cmd activity stop-app`, handing Android focus directly to the remaining open Android app so Waydroid's stock launcher window never pops up unexpectedly. Closing the final open Android card cleans up any remaining media playback and returns the container cleanly to idle (`open_windows=0`).

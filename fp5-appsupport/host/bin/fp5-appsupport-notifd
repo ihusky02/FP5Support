@@ -35,6 +35,8 @@ IGNORE_CONF_FILE = Path("/etc/fp5-appsupport-notif-ignore.conf")
 NOTIF_TCP_HOST = "0.0.0.0"
 NOTIF_TCP_PORT = 29472
 POKE_SOCK_PATH = Path("/run/fp5-appsupport/poke.sock")
+TARGET_APP_FILE = Path("/run/fp5-appsupport/target_app")
+READY_APP_FILE = Path("/run/fp5-appsupport/ready_app")
 DISPLAY_STATE_FILE = Path("/run/fp5-appsupport/display_state")
 
 DEF_USER = "defaultuser" if Path("/home/defaultuser").is_dir() else "nemo"
@@ -55,6 +57,7 @@ SYNC_LOCK = threading.Lock()
 LAST_SYNC_TS = 0.0
 ANDROID_WM_LOCK = threading.Lock()
 LAST_CLOSE_TS = 0.0
+APP_SWITCH_SEQ = 0
 
 
 def _is_ignored_pkg(pkg: str) -> bool:
@@ -272,24 +275,133 @@ def _prepare_android_launch(pkg: str) -> bytes:
     return b"ready\n"
 
 
-def _close_android_app() -> None:
-    """Triggered by Lipstick qt_extended_surface::close when the user closes the Android app card.
+def _write_run_file(path: Path, text: str) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        tmp.replace(path)
+    except OSError:
+        pass
 
-    1. Captures the active/focused Android app plus any user app actively playing media audio.
-    2. Immediately sets waydroid.active_apps=none and pokes SurfaceFlinger so hwcomposer destroys
-       its Wayland surface and Lipstick finishes closing the card smoothly.
-    3. Dispatches media stop, moves Android to Home, and runs Android 13 `cmd activity stop-app`
-       on the closed/playing user app(s) — stopping all activities, services, video, and music
-       playback WITHOUT setting FLAG_STOPPED (so FCM push notifications like WhatsApp still work).
+
+def _open_or_focus_android_app(pkg: str, title: str = "", explicit_seq: int = 0, write_target: bool = True) -> None:
+    """Launch or bring an existing Android app task to the foreground for its dedicated Lipstick card.
+
+    - Writes /run/fp5-appsupport/target_app (when opened via launcher) so libfp5_hwc_mesa.so
+      creates/raises a dedicated Wayland surface with wl_shell_surface::set_class(pkg).
+    - Keeps waydroid.active_apps=Waydroid so other open Android app cards remain intact.
+    - Once mFocusedApp matches pkg (or Keyguard PIN screen is visible), writes ready_app and
+      pokes SurfaceFlinger so the new card renders cleanly without flashing the outgoing app.
+    """
+    global APP_SWITCH_SEQ
+    safe_pkg = re.sub(r"[^a-zA-Z0-9._]", "", pkg or "")
+    if not safe_pkg:
+        return
+    clean_title = (title or safe_pkg).replace("\t", " ").replace("\n", " ").replace("\r", " ").strip() or safe_pkg
+
+    with ANDROID_WM_LOCK:
+        if explicit_seq > 0:
+            seq = explicit_seq
+        else:
+            APP_SWITCH_SEQ += 1
+            seq = APP_SWITCH_SEQ
+
+        if write_target:
+            _write_run_file(TARGET_APP_FILE, f"{safe_pkg}\t{clean_title}\t{seq}\n")
+
+        # Poke once right away so libfp5_hwc_mesa.so snapshots the outgoing app BEFORE Android switches tasks!
+        _poke_surfaceflinger()
+
+        script = (
+            f'pkg="{safe_pkg}"; '
+            'cmp="$(cmd package resolve-activity --brief -c android.intent.category.LAUNCHER "$pkg" 2>/dev/null | tail -n 1 | tr -d "\\r\\n")"; '
+            'if printf "%s" "$cmp" | grep -q "/"; then '
+            '  am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n "$cmp" -f 0x10200000 >/dev/null 2>&1 || true; '
+            'else '
+            '  monkey -p "$pkg" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true; '
+            'fi; '
+            'setprop waydroid.active_apps Waydroid; '
+            'i=0; '
+            'while [ "$i" -lt 18 ]; do '
+            '  dw="$(dumpsys window 2>/dev/null | grep -E "isKeyguardShowing=|mFocusedApp=|mCurrentFocus=")"; '
+            '  if printf "%s" "$dw" | grep -qE "isKeyguardShowing=true|mFocusedApp=.*${pkg}|mCurrentFocus=.*${pkg}"; then break; fi; '
+            '  sleep 0.05; i=$((i + 1)); '
+            'done'
+        )
+        try:
+            subprocess.run(
+                ["waydroid", "shell", "--", "sh", "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=6,
+                check=False,
+            )
+        except Exception as exc:
+            print(f"[fp5-appsupport-notifd] OPEN/FOCUS error for {safe_pkg}: {exc}", flush=True)
+
+        _write_run_file(READY_APP_FILE, f"{safe_pkg}\t{seq}\n")
+        _poke_surfaceflinger()
+        print(f"[fp5-appsupport-notifd] {'Opened' if write_target else 'Focused'} independent card: {safe_pkg} (seq={seq})", flush=True)
+
+
+def _close_android_app(target_pkg: str = "", remaining: int = 0, fallback_pkg: str = "") -> None:
+    """Triggered by Lipstick qt_extended_surface::close when the user closes an Android app card.
+
+    - If target_pkg is provided and remaining > 0: stops ONLY target_pkg (leaving all other open
+      Android app cards intact!), focuses fallback_pkg if target_pkg was in front (avoiding
+      Android Launcher3 ever appearing), and pokes SurfaceFlinger to destroy the closed surface.
+    - If remaining == 0 (last card closed): stops target_pkg plus any active media-playing app,
+      dispatches media stop, moves Android to Home, and sets waydroid.active_apps=none.
     """
     global LAST_CLOSE_TS
+    safe_pkg = re.sub(r"[^a-zA-Z0-9._]", "", target_pkg or "")
+    safe_fb = re.sub(r"[^a-zA-Z0-9._]", "", fallback_pkg or "")
     with ANDROID_WM_LOCK:
         now = time.time()
-        if now - LAST_CLOSE_TS < 0.4:
+        if not safe_pkg and now - LAST_CLOSE_TS < 0.4:
             return
         LAST_CLOSE_TS = now
 
-        script = r'''
+        if safe_pkg and remaining > 0:
+            # Remove target_app if it still points to the closed package so it can never be re-read
+            try:
+                if TARGET_APP_FILE.is_file() and TARGET_APP_FILE.read_text(encoding="utf-8", errors="ignore").startswith(safe_pkg + "\t"):
+                    TARGET_APP_FILE.unlink()
+            except OSError:
+                pass
+            script = (
+                f'pkg="{safe_pkg}"; fb="{safe_fb}"; '
+                'if dumpsys window 2>/dev/null | grep -E "mFocusedApp=|mCurrentFocus=" | grep -q "$pkg"; then '
+                '  if [ -n "$fb" ] && [ "$fb" != "$pkg" ]; then '
+                '    cmp="$(cmd package resolve-activity --brief -c android.intent.category.LAUNCHER "$fb" 2>/dev/null | tail -n 1 | tr -d "\\r\\n")"; '
+                '    if printf "%s" "$cmp" | grep -q "/"; then '
+                '      am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n "$cmp" -f 0x10200000 >/dev/null 2>&1 || true; '
+                '    else '
+                '      am start -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null 2>&1 || true; '
+                '    fi; '
+                '  else '
+                '    am start -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null 2>&1 || true; '
+                '  fi; '
+                'fi; '
+                'case "$pkg" in '
+                '  ""|none|Waydroid|android|com.android.systemui|com.android.launcher3|com.fp5.appsupport.bridge|com.google.android.gms|com.android.settings|com.android.phone|com.android.providers.*) ;; '
+                '  *) cmd activity stop-app "$pkg" >/dev/null 2>&1 || true ;; '
+                'esac; '
+                'service call SurfaceFlinger 1006 >/dev/null 2>&1 || true; '
+                'echo "STOPPED_ONE:$pkg (remaining=' + str(remaining) + ')"'
+            )
+        else:
+            try:
+                TARGET_APP_FILE.unlink()
+            except FileNotFoundError:
+                pass
+            try:
+                READY_APP_FILE.unlink()
+            except FileNotFoundError:
+                pass
+            script = f'target_pkg="{safe_pkg}"\n' + r'''
 active_prop="$(getprop waydroid.active_apps 2>/dev/null | tr -d '\r\n')"
 dw="$(dumpsys window 2>/dev/null | grep -E 'mFocusedApp=|mCurrentFocus=')"
 focused_pkg="$(printf '%s\n' "$dw" | sed -n 's/.* u0 \([a-zA-Z0-9._]*\)\/.*/\1/p' | head -n 1)"
@@ -324,7 +436,7 @@ is_protected() {
 }
 
 seen=" "
-for pkg in "$active_prop" "$focused_pkg" $playing_pkgs $ms_pkgs; do
+for pkg in "$target_pkg" "$active_prop" "$focused_pkg" $playing_pkgs $ms_pkgs; do
   pkg="$(printf '%s' "$pkg" | tr -cd 'a-zA-Z0-9._')"
   if is_protected "$pkg"; then
     continue
@@ -362,7 +474,7 @@ def _poke_server_loop() -> None:
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     srv.bind(str(POKE_SOCK_PATH))
     os.chmod(str(POKE_SOCK_PATH), 0o666)
-    srv.listen(8)
+    srv.listen(16)
     srv.settimeout(1.0)
     while not STOP:
         try:
@@ -378,18 +490,48 @@ def _poke_server_loop() -> None:
             req = ""
             try:
                 conn.settimeout(0.06)
-                raw = conn.recv(256)
+                raw = conn.recv(512)
                 if raw:
                     req = raw.decode("utf-8", errors="ignore").strip()
             except socket.timeout:
                 req = ""
-            if req.startswith("PREPARE"):
+            if req.startswith("OPEN_APP "):
+                rest = req[len("OPEN_APP "):].strip()
+                if "\t" in rest:
+                    pkg, title = rest.split("\t", 1)
+                else:
+                    parts = rest.split(None, 1)
+                    pkg = parts[0] if parts else ""
+                    title = parts[1] if len(parts) > 1 else pkg
+                _open_or_focus_android_app(pkg.strip(), title.strip(), explicit_seq=0, write_target=True)
+                try:
+                    conn.sendall(b"ok\n")
+                except OSError:
+                    pass
+            elif req.startswith("FOCUS_APP "):
+                parts = req.split()
+                pkg = parts[1] if len(parts) > 1 else ""
+                seq = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+                threading.Thread(
+                    target=_open_or_focus_android_app,
+                    args=(pkg, pkg, seq, False),
+                    daemon=True,
+                ).start()
+                try:
+                    conn.sendall(b"ok\n")
+                except OSError:
+                    pass
+            elif req.startswith("PREPARE"):
                 parts = req.split(None, 1)
                 pkg = parts[1].strip() if len(parts) > 1 else ""
                 reply = _prepare_android_launch(pkg)
                 conn.sendall(reply)
             elif req.startswith("CLOSE_APP"):
-                threading.Thread(target=_close_android_app, daemon=True).start()
+                parts = req.split()
+                pkg = parts[1] if len(parts) > 1 else ""
+                rem = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+                fb = parts[3] if len(parts) > 3 else ""
+                threading.Thread(target=_close_android_app, args=(pkg, rem, fb), daemon=True).start()
                 try:
                     conn.sendall(b"ok\n")
                 except OSError:

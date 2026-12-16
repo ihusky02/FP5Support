@@ -131,7 +131,8 @@ Type=Application
 Name={name}
 Icon={icon}
 Exec={exec_cmd}
-StartupWMClass=waydroid.{pkg}
+StartupWMClass={pkg}
+X-apkd-packageName={pkg}
 Categories=X-FP5-Android;
 Comment=Android app via FP5-AppSupport ({pkg})
 

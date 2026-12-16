@@ -50,38 +50,16 @@ if ! waydroid status 2>/dev/null | grep -q "Session:.*RUNNING"; then
     done
 fi
 
-# Sprawdz czy ekran blokady Androida (Keyguard/PIN) jest aktywny; jesli Android jest odblokowany,
-# przenies poprzednia aplikacje (np. Moje ING) czysto do tla przez HOME, aby nie mignela przy starcie
-# ani nie wyskakiwala po nacisnieciu Wstecz.
-prep_state="$(sock_cmd "PREPARE ${PKG}")"
-
-# Jesli okno Waydroid jest juz otwarte w tle (zminimalizowane w Lipsticku),
-# zamknij stare okno Wayland, aby Lipstick natychmiast podniosl nowe na pierwszy plan.
-cur_open="$(waydroid prop get waydroid.open_windows 2>/dev/null | tr -d '\r\n' || true)"
-if [ -n "$cur_open" ] && [ "$cur_open" != "0" ]; then
-    waydroid prop set waydroid.active_apps none >/dev/null 2>&1 || true
-    sock_cmd "POKE" >/dev/null
-    j=0
-    while [ "$j" -lt 10 ]; do
-        ow="$(waydroid prop get waydroid.open_windows 2>/dev/null | tr -d '\r\n' || true)"
-        if [ "$ow" = "0" ] || [ -z "$ow" ]; then
-            break
-        fi
-        sleep 0.1
-        j=$((j + 1))
-    done
+# Odczytaj czytelna nazwe aplikacji z pliku .desktop (tytul karty w Sailfish OS)
+DESKTOP_FILE="/home/defaultuser/.local/share/applications/fp5-android-${PKG}.desktop"
+TITLE="$PKG"
+if [ -f "$DESKTOP_FILE" ]; then
+    t="$(sed -n 's/^Name=//p' "$DESKTOP_FILE" | head -n 1 | tr -d '\r\n\t')"
+    [ -n "$t" ] && TITLE="$t"
 fi
 
-# Uruchom wylacznie wskazana aplikacje Androida
-waydroid app launch "$PKG" >/dev/null 2>&1 || true
-
-# Jesli Android ma aktywny ekran PIN (Keyguard), hwcomposer ukrywa okno gdy active_apps != Waydroid,
-# przez co zadna aplikacja nie moglaby sie pokazac. Przelaczamy wtedy active_apps=Waydroid,
-# aby natychmiast wyswietlic ekran wpisania PIN (po odblokowaniu od razu otwiera sie $PKG).
-if [ "$prep_state" = "locked" ]; then
-    waydroid prop set waydroid.active_apps Waydroid >/dev/null 2>&1 || true
-    sock_cmd "POKE" >/dev/null
-fi
+# Uruchom / podnies niezalezna karte wybranej aplikacji Androida bez zamykania innych otwartych kart
+sock_cmd "OPEN_APP ${PKG}	${TITLE}" >/dev/null
 
 j=0
 while [ "$j" -lt 15 ]; do
@@ -91,16 +69,11 @@ while [ "$j" -lt 15 ]; do
     fi
     if [ "$j" = "2" ] || [ "$j" = "6" ]; then
         sock_cmd "POKE" >/dev/null
-    elif [ "$j" = "10" ]; then
-        # Fallback: jesli okno nadal nie wstalo (np. Keyguard pojawil sie w trakcie), pozwol pokazac UI
-        waydroid prop set waydroid.active_apps Waydroid >/dev/null 2>&1 || true
-        sock_cmd "POKE" >/dev/null
     fi
     sleep 0.1
     j=$((j + 1))
 done
 
-DESKTOP_FILE="/home/defaultuser/.local/share/applications/fp5-android-${PKG}.desktop"
 if [ -f "$DESKTOP_FILE" ]; then
     dbus-send --session --dest=org.nemomobile.lipstick /LauncherModel \
         org.nemomobile.lipstick.LauncherModel.cancelNotifyLaunching \
