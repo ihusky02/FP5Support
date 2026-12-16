@@ -111,6 +111,14 @@ if [ -d "${APP_DIR}/host/settings" ]; then
     chmod 0644 /usr/share/waydroid/settings/Waydroid.qml /usr/share/waydroid/settings/fp5_bt_settings.py
 fi
 
+# Native Sailfish OS Lockscreen / Home incoming VoIP call UI (WhatsApp / Telegram / Signal)
+if [ -d "${APP_DIR}/host/call-ui" ]; then
+    mkdir -p /usr/share/fp5-call-ui/qml
+    cp -a "${APP_DIR}/host/call-ui/fp5-call-ui.qml" /usr/share/fp5-call-ui/qml/fp5-call-ui.qml
+    cp -a "${APP_DIR}/host/call-ui/fp5_call_backend.py" /usr/share/fp5-call-ui/qml/fp5_call_backend.py
+    chmod 0644 /usr/share/fp5-call-ui/qml/fp5-call-ui.qml /usr/share/fp5-call-ui/qml/fp5_call_backend.py
+fi
+
 cp -a "${APP_DIR}/android-bridge/FP5AppSupportBridge.apk" /opt/fp5-appsupport/android/FP5AppSupportBridge.apk
 cp -a "${APP_DIR}/host/prebuilt/gpu/vulkan.adreno.so" /opt/fp5-appsupport/gpu/vulkan.adreno.so
 cp -a "${APP_DIR}/host/prebuilt/gpu/libfp5_hwc_mesa.so" /opt/fp5-appsupport/gpu/libfp5_hwc_mesa.so

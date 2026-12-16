@@ -1,0 +1,26 @@
+#!/bin/sh
+# fp5-call-ui - Single-instance on-demand Sailfish OS Lockscreen/Home VoIP Call UI launcher.
+set -eu
+
+UID_NUM="$(id -u)"
+export XDG_RUNTIME_DIR="/run/user/${UID_NUM}"
+if [ -S "${XDG_RUNTIME_DIR}/dbus/user_bus_socket" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/dbus/user_bus_socket"
+elif [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+fi
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-../../display/wayland-0}"
+export EGL_PLATFORM="wayland"
+export QT_QPA_PLATFORM="wayland"
+export QT_WAYLAND_DISABLE_WINDOWDECORATION="1"
+export QT_WAYLAND_FORCE_DPI="96"
+export QT_WAYLAND_RESIZE_AFTER_SWAP="1"
+
+LOCK_FILE="${XDG_RUNTIME_DIR}/fp5-call-ui.lock"
+exec 9>"${LOCK_FILE}"
+if ! flock -n 9; then
+    # Call UI is already running and polling /run/fp5-appsupport/call_state.json
+    exit 0
+fi
+
+exec /usr/bin/sailfish-qml fp5-call-ui
