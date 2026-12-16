@@ -215,7 +215,35 @@ if changed:
 PY
     fi
 
-    mkdir -p /var/lib/waydroid/overlay/vendor/lib/hw /var/lib/waydroid/overlay/vendor/lib64/hw /var/lib/waydroid/overlay/vendor/etc/init /var/lib/waydroid/overlay/system/app/NfcNci
+    mkdir -p /var/lib/waydroid/overlay/vendor/lib/hw /var/lib/waydroid/overlay/vendor/lib64/hw /var/lib/waydroid/overlay/vendor/etc/init /var/lib/waydroid/overlay/vendor/etc/permissions /var/lib/waydroid/overlay/system/app/NfcNci
+
+    # Deklaracje rzeczywistych cech sprzetowych Fairphone 5 (BLE 5.2, wielodotyk Goodix, telefonia GSM)
+    # potrzebne do prawidlowego rozpoznawania kompatybilnosci aplikacji (np. Zepp, zegarki, mapy) w Sklepie Play
+    cat > /var/lib/waydroid/overlay/vendor/etc/permissions/android.hardware.bluetooth_le.xml <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<permissions>
+    <feature name="android.hardware.bluetooth_le" />
+</permissions>
+EOF
+    cat > /var/lib/waydroid/overlay/vendor/etc/permissions/android.hardware.touchscreen.multitouch.jazzhand.xml <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<permissions>
+    <feature name="android.hardware.touchscreen.multitouch" />
+    <feature name="android.hardware.touchscreen.multitouch.distinct" />
+    <feature name="android.hardware.touchscreen.multitouch.jazzhand" />
+</permissions>
+EOF
+    cat > /var/lib/waydroid/overlay/vendor/etc/permissions/android.hardware.telephony.gsm.xml <<'EOF'
+<?xml version="1.0" encoding="utf-8"?>
+<permissions>
+    <feature name="android.hardware.telephony" />
+    <feature name="android.hardware.telephony.gsm" />
+</permissions>
+EOF
+    chmod 0644 \
+        /var/lib/waydroid/overlay/vendor/etc/permissions/android.hardware.bluetooth_le.xml \
+        /var/lib/waydroid/overlay/vendor/etc/permissions/android.hardware.touchscreen.multitouch.jazzhand.xml \
+        /var/lib/waydroid/overlay/vendor/etc/permissions/android.hardware.telephony.gsm.xml
 
     # Alokator buforow Gralloc4 musi alokowac liniowe dma-buf (stride == map_stride)
     # oraz poprawne 3-plaszczyznowe YV12 i 64B wyrownanie NV12 pod Adreno 643L Turnip
