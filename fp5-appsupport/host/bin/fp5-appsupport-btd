@@ -234,6 +234,11 @@ class BluetoothBridge:
                 return
             if enable:
                 grant_cmd = (
+                    "setprop bluetooth.device.class_of_device 90,2,12; "
+                    "setprop bluetooth.device.default_name 'Fairphone 5'; "
+                    "setprop bluetooth.profile.gatt.enabled true; "
+                    "setprop bluetooth.profile.hfp.ag.enabled true; "
+                    "setprop bluetooth.profile.hid.host.enabled true; "
                     "for p in BLUETOOTH_CONNECT BLUETOOTH_SCAN BLUETOOTH_ADVERTISE "
                     "ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION POST_NOTIFICATIONS; do "
                     "pm grant com.android.bluetooth android.permission.$p 2>/dev/null || true; "

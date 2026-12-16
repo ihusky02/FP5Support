@@ -185,6 +185,29 @@ fi
 mkdir -p /var/lib/waydroid/overlay
 cp -a "${APP_DIR}/overlay/"* /var/lib/waydroid/overlay/
 
+# Persist Android 13 Bluetooth Smartphone Class of Device (0x5A020C) & core wearable profiles
+if [ -f /var/lib/waydroid/waydroid.cfg ]; then
+    python3 - <<'PY'
+import configparser
+cfg_path = "/var/lib/waydroid/waydroid.cfg"
+cp = configparser.ConfigParser()
+cp.optionxform = str
+cp.read(cfg_path)
+if "properties" not in cp:
+    cp["properties"] = {}
+for k, v in {
+    "bluetooth.device.class_of_device": "90,2,12",
+    "bluetooth.device.default_name": "Fairphone 5",
+    "bluetooth.profile.gatt.enabled": "true",
+    "bluetooth.profile.hfp.ag.enabled": "true",
+    "bluetooth.profile.hid.host.enabled": "true",
+}.items():
+    cp["properties"][k] = v
+with open(cfg_path, "w") as f:
+    cp.write(f)
+PY
+fi
+
 echo "=== [5/6] Starting FP5-AppSupport container, camera/GPS/BT/power bridges & granting permissions ==="
 systemctl enable \
     waydroid-container.service \
