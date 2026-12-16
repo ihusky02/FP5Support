@@ -155,10 +155,20 @@ EOF
         if ! grep -q "fp5-appsupport" "$LXC_NODES_FILE" 2>/dev/null; then
             cat >> "$LXC_NODES_FILE" <<EOF
 
-# FP5-AppSupport hardware bridge sockets (GPS + Bluetooth HCI)
+# FP5-AppSupport hardware bridge sockets (GPS + Bluetooth HCI + Media + Notif)
 lxc.mount.entry = /run/fp5-appsupport run/fp5-appsupport none bind,create=dir,optional 0 0
 EOF
             ok "Dodano mapowanie LXC dla mostkow GPS/BT (/run/fp5-appsupport)."
+        fi
+
+        # Dodatkowy plik config_fp5 dolaczany z config (odporny na regeneracje config_nodes)
+        LXC_DIR="$(dirname "$LXC_NODES_FILE")"
+        cat > "${LXC_DIR}/config_fp5" <<EOF
+# FP5-AppSupport persistent LXC mount overrides
+lxc.mount.entry = /run/fp5-appsupport run/fp5-appsupport none bind,create=dir,optional 0 0
+EOF
+        if [ -f "${LXC_DIR}/config" ] && ! grep -q "config_fp5" "${LXC_DIR}/config" 2>/dev/null; then
+            echo "lxc.include = ${LXC_DIR}/config_fp5" >> "${LXC_DIR}/config"
         fi
 
         # Usun stare wpisane bezposrednio do config_nodes
@@ -567,6 +577,19 @@ cmd_grant_bridge() {
     su - "$DEF_USER" -c "XDG_RUNTIME_DIR=/run/user/100000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/100000/dbus/user_bus_socket /usr/local/bin/fp5-appsupport-launcher-sync" || true
 }
 
+cmd_ensure_mounts() {
+    need_root "$@"
+    mkdir -p /run/fp5-appsupport /run/fp5-appsupport/cam
+    chmod 0755 /run/fp5-appsupport
+    chown "${DEF_USER}:${DEF_USER}" /run/fp5-appsupport/cam 2>/dev/null || true
+    chmod 0755 /run/fp5-appsupport/cam
+    # Czysc zalegle target_app/ready_app tylko gdy kontener LXC nie dziala
+    if [ "$(lxc-info -P /var/lib/waydroid/lxc -n waydroid -sH 2>/dev/null || true)" != "RUNNING" ]; then
+        rm -f /run/fp5-appsupport/target_app /run/fp5-appsupport/ready_app
+    fi
+    configure_lxc_hardware_mounts
+}
+
 cmd_start() {
     need_root "$@"
     log "Uruchamiam FP5-AppSupport (kontener + mostki GPS, Bluetooth i powiadomien)..."
@@ -697,6 +720,7 @@ case "$cmd" in
     init)            cmd_init "$@" ;;
     start)           cmd_start "$@" ;;
     stop)            cmd_stop "$@" ;;
+    ensure-mounts)   cmd_ensure_mounts "$@" ;;
     grant-bridge)    cmd_grant_bridge "$@" ;;
     sync-apps)       /usr/local/bin/fp5-appsupport-launcher-sync ;;
     bt-mode)         cmd_bt_mode "$@" ;;

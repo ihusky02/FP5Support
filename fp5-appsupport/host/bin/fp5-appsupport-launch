@@ -59,7 +59,12 @@ if [ -f "$DESKTOP_FILE" ]; then
 fi
 
 # Uruchom / podnies niezalezna karte wybranej aplikacji Androida bez zamykania innych otwartych kart
-sock_cmd "OPEN_APP ${PKG}	${TITLE}" >/dev/null
+if [ -S /run/fp5-appsupport/poke.sock ]; then
+    sock_cmd "OPEN_APP ${PKG}	${TITLE}" >/dev/null
+else
+    # Fallback jesli notifd nie byl jeszcze gotowy
+    waydroid app launch "$PKG" >/dev/null 2>&1 || true
+fi
 
 j=0
 while [ "$j" -lt 15 ]; do

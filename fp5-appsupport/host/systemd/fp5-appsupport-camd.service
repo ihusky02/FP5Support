@@ -1,7 +1,6 @@
 [Unit]
 Description=FP5-AppSupport Sailfish OS DroidCamSrc -> Android V4L2 Camera Bridge
-After=graphical.target droid-hal-init.service
-Before=waydroid-container.service
+After=droid-hal-init.service
 
 [Service]
 Type=simple

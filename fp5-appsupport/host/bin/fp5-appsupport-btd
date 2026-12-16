@@ -60,6 +60,19 @@ class BluetoothBridge:
         )
         return res.stdout if res.returncode == 0 else ""
 
+    def _active_hci_id(self) -> int:
+        probe = self.probe_hci()
+        adapters = probe.get("adapters") or []
+        if adapters and isinstance(adapters[0], dict) and "id" in adapters[0]:
+            try:
+                return int(adapters[0]["id"])
+            except (TypeError, ValueError):
+                pass
+        return 0
+
+    def _adapter_path(self) -> str:
+        return f"/org/bluez/hci{self._active_hci_id()}"
+
     def _is_bt_powered(self) -> bool:
         res = run_cmd(
             [
@@ -69,7 +82,7 @@ class BluetoothBridge:
                 "--dest",
                 "org.bluez",
                 "--object-path",
-                ADAPTER_PATH,
+                self._adapter_path(),
                 "--method",
                 "org.freedesktop.DBus.Properties.Get",
                 "org.bluez.Adapter1",
@@ -89,7 +102,7 @@ class BluetoothBridge:
                 "--dest",
                 "org.bluez",
                 "--object-path",
-                ADAPTER_PATH,
+                self._adapter_path(),
                 "--method",
                 "org.freedesktop.DBus.Properties.Set",
                 "org.bluez.Adapter1",
@@ -107,8 +120,9 @@ class BluetoothBridge:
             import dbus  # type: ignore
 
             bus = dbus.SystemBus()
-            adapter = dbus.Interface(bus.get_object("org.bluez", ADAPTER_PATH), "org.bluez.Adapter1")
-            props = dbus.Interface(bus.get_object("org.bluez", ADAPTER_PATH), "org.freedesktop.DBus.Properties")
+            apath = self._adapter_path()
+            adapter = dbus.Interface(bus.get_object("org.bluez", apath), "org.bluez.Adapter1")
+            props = dbus.Interface(bus.get_object("org.bluez", apath), "org.freedesktop.DBus.Properties")
             if do_scan:
                 run_cmd(["connmanctl", "enable", "bluetooth"], timeout=4)
                 try:
@@ -182,51 +196,118 @@ class BluetoothBridge:
         RUN_DIR.mkdir(parents=True, exist_ok=True)
         STATE_FILE.write_text(json.dumps({"mode": self.mode, "ts": time.time()}) + "\n", encoding="utf-8")
 
+    def _unblock_bt_rfkill(self) -> None:
+        """Ensure Linux rfkill does not soft-block Bluetooth (prevents ERFKILL on HCI_CHANNEL_USER)."""
+        rfkill_root = Path("/sys/class/rfkill")
+        if rfkill_root.is_dir():
+            for entry in rfkill_root.iterdir():
+                try:
+                    t = (entry / "type").read_text(encoding="utf-8", errors="ignore").strip()
+                    if t == "bluetooth":
+                        soft = entry / "soft"
+                        if soft.read_text(encoding="utf-8", errors="ignore").strip() != "0":
+                            soft.write_text("0\n", encoding="utf-8")
+                except OSError:
+                    continue
+        run_cmd(["rfkill", "unblock", "bluetooth"], timeout=3)
+
+    def _lxc_is_running(self) -> bool:
+        res = run_cmd(["lxc-info", "-P", "/var/lib/waydroid/lxc", "-n", "waydroid", "-sH"], timeout=3)
+        return res.returncode == 0 and res.stdout.strip() == "RUNNING"
+
+    def _android_boot_completed(self) -> bool:
+        if not self._lxc_is_running():
+            return False
+        res = run_cmd(["waydroid", "shell", "--", "getprop", "sys.boot_completed"], timeout=4)
+        return res.returncode == 0 and res.stdout.strip() == "1"
+
+    def _android_bt_setting(self) -> str:
+        if not self._android_boot_completed():
+            return ""
+        res = run_cmd(["waydroid", "shell", "--", "settings", "get", "global", "bluetooth_on"], timeout=4)
+        return res.stdout.strip() if res.returncode == 0 else ""
+
     def _waydroid_bt_control(self, enable: bool) -> None:
-        """Cleanly enable or disable native Android Bluetooth inside Waydroid."""
-        chk = run_cmd(["systemctl", "is-active", "waydroid-container.service"], timeout=4)
-        if chk.returncode != 0 or chk.stdout.strip() != "active":
-            return
-        if enable:
-            # Ensure com.android.bluetooth has runtime BT/location permissions granted
-            grant_cmd = (
-                "for p in BLUETOOTH_CONNECT BLUETOOTH_SCAN BLUETOOTH_ADVERTISE "
-                "ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION POST_NOTIFICATIONS; do "
-                "pm grant com.android.bluetooth android.permission.$p 2>/dev/null || true; "
-                "done; svc bluetooth enable"
+        """Cleanly enable or disable native Android Bluetooth inside Waydroid (non-fatal)."""
+        try:
+            if not self._android_boot_completed():
+                return
+            if enable:
+                grant_cmd = (
+                    "for p in BLUETOOTH_CONNECT BLUETOOTH_SCAN BLUETOOTH_ADVERTISE "
+                    "ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION POST_NOTIFICATIONS; do "
+                    "pm grant com.android.bluetooth android.permission.$p 2>/dev/null || true; "
+                    "done; settings put global bluetooth_on 1; svc bluetooth enable"
+                )
+                run_cmd(["waydroid", "shell", "--", "sh", "-c", grant_cmd], timeout=12)
+            else:
+                run_cmd(
+                    ["waydroid", "shell", "--", "sh", "-c", "settings put global bluetooth_on 0; svc bluetooth disable"],
+                    timeout=6,
+                )
+                time.sleep(1.2)
+        except Exception as exc:
+            print(f"[fp5-appsupport-btd] warn: waydroid BT control ({enable}) failed: {exc}", flush=True)
+
+    def _start_hci_proxy_locked(self) -> bool:
+        if not HCI_PROXY_BIN.is_file():
+            return False
+        RUN_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(str(RUN_DIR), 0o755)
+        log_path = RUN_DIR / "bt-hci-proxy.log"
+        for attempt in range(2):
+            self._unblock_bt_rfkill()
+            dev_id = self._active_hci_id()
+            try:
+                log_fh = open(str(log_path), "ab")
+            except OSError:
+                log_fh = subprocess.DEVNULL  # type: ignore[assignment]
+            self.hci_proc = subprocess.Popen(
+                [str(HCI_PROXY_BIN), "--server", "--dev", str(dev_id), "--sock", str(HCI_SOCK_PATH)],
+                stdout=subprocess.DEVNULL,
+                stderr=log_fh,
             )
-            run_cmd(["waydroid", "shell", "--", "sh", "-c", grant_cmd], timeout=12)
-        else:
-            run_cmd(["waydroid", "shell", "--", "svc", "bluetooth", "disable"], timeout=10)
-            time.sleep(1.5)
+            if hasattr(log_fh, "close"):
+                try:
+                    log_fh.close()
+                except Exception:
+                    pass
+            time.sleep(0.5)
+            if self.hci_proc.poll() is None and HCI_SOCK_PATH.exists():
+                try:
+                    os.chmod(str(HCI_SOCK_PATH), 0o666)
+                except OSError:
+                    pass
+                return True
+            self.hci_proc = None
+            if attempt == 0:
+                print("[fp5-appsupport-btd] hci-proxy attempt 1 failed; unblocking rfkill & restarting bluebinder.service...", flush=True)
+                self._unblock_bt_rfkill()
+                run_cmd(["systemctl", "restart", "bluebinder.service"], timeout=10)
+                time.sleep(1.0)
+        return False
 
     def handoff(self, target: str) -> Dict[str, Any]:
+        need_android_enable = False
         with self.lock:
             if target == "android":
                 if self.mode == "android" and self.hci_proc and self.hci_proc.poll() is None:
-                    self._waydroid_bt_control(True)
-                    return self.snapshot()
-                run_cmd(["systemctl", "start", "bluebinder.service"], timeout=10)
-                run_cmd(["systemctl", "stop", "bluetooth.service"], timeout=10)
-                time.sleep(0.5)
-                if HCI_PROXY_BIN.is_file():
-                    RUN_DIR.mkdir(parents=True, exist_ok=True)
-                    self.hci_proc = subprocess.Popen(
-                        [str(HCI_PROXY_BIN), "--server", "--dev", "0", "--sock", str(HCI_SOCK_PATH)],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.PIPE,
-                    )
-                    time.sleep(0.4)
-                    if self.hci_proc.poll() is None:
+                    need_android_enable = True
+                else:
+                    run_cmd(["systemctl", "start", "bluebinder.service"], timeout=10)
+                    run_cmd(["systemctl", "stop", "bluetooth.service"], timeout=10)
+                    self._unblock_bt_rfkill()
+                    time.sleep(0.5)
+                    if self._start_hci_proxy_locked():
                         self.mode = "android"
                         self._save_state()
-                        self._waydroid_bt_control(True)
+                        need_android_enable = True
                     else:
+                        print("[fp5-appsupport-btd] Failed to start fp5-bt-hci-proxy; rolling back to Sailfish BlueZ.", flush=True)
+                        run_cmd(["systemctl", "start", "bluebinder.service"], timeout=10)
                         run_cmd(["systemctl", "start", "bluetooth.service"], timeout=10)
                         self.mode = "shared"
-                else:
-                    run_cmd(["systemctl", "start", "bluetooth.service"], timeout=10)
-                    self.mode = "shared"
+                        self._save_state()
             else:
                 self._waydroid_bt_control(False)
                 if self.hci_proc and self.hci_proc.poll() is None:
@@ -240,6 +321,7 @@ class BluetoothBridge:
                     HCI_SOCK_PATH.unlink()
                 except OSError:
                     pass
+                self._unblock_bt_rfkill()
                 run_cmd(["systemctl", "start", "bluebinder.service"], timeout=10)
                 run_cmd(["systemctl", "start", "bluetooth.service"], timeout=10)
                 time.sleep(0.6)
@@ -247,6 +329,8 @@ class BluetoothBridge:
                 self._set_bt_powered(True)
                 self.mode = "shared"
                 self._save_state()
+        if need_android_enable:
+            threading.Thread(target=self._waydroid_bt_control, args=(True,), daemon=True).start()
         snap = self.snapshot()
         self.broadcast(snap)
         return snap
@@ -260,7 +344,7 @@ class BluetoothBridge:
 
     def connect_device(self, addr: str, disconnect: bool = False) -> Dict[str, Any]:
         if self.mode == "shared" and re.match(r"^[0-9A-Fa-f:]{17}$", addr):
-            dev_path = f"{ADAPTER_PATH}/dev_{addr.upper().replace(':', '_')}"
+            dev_path = f"{self._adapter_path()}/dev_{addr.upper().replace(':', '_')}"
             method = "org.bluez.Device1.Disconnect" if disconnect else "org.bluez.Device1.Connect"
             run_cmd(
                 [
@@ -394,8 +478,37 @@ class BluetoothBridge:
         threading.Thread(target=self._accept_loop, args=(unix_srv,), daemon=True).start()
 
         print(f"[fp5-appsupport-btd] Listening on TCP :{port} and {SOCK_PATH} (mode={self.mode})", flush=True)
+        proxy_restart_failures = 0
+        was_booted = False
         while not self.stop_event.is_set():
-            self.stop_event.wait(1.0)
+            self.stop_event.wait(2.0)
+            if self.stop_event.is_set():
+                break
+            if self.mode == "android":
+                # Watchdog 1: auto-restart fp5-bt-hci-proxy if it died unexpectedly
+                with self.lock:
+                    if self.mode == "android" and (self.hci_proc is None or self.hci_proc.poll() is not None):
+                        print("[fp5-appsupport-btd] Watchdog: fp5-bt-hci-proxy exited; restarting...", flush=True)
+                        if self._start_hci_proxy_locked():
+                            proxy_restart_failures = 0
+                        else:
+                            proxy_restart_failures += 1
+                if proxy_restart_failures >= 3:
+                    print("[fp5-appsupport-btd] Watchdog: 3 proxy failures; falling back cleanly to Sailfish BlueZ.", flush=True)
+                    proxy_restart_failures = 0
+                    self.handoff("sailfish")
+                    continue
+                # Watchdog 2: if Android finished booting while already in android BT mode, enable BT once
+                now_booted = self._android_boot_completed()
+                if now_booted and not was_booted:
+                    threading.Thread(target=self._waydroid_bt_control, args=(True,), daemon=True).start()
+                was_booted = now_booted
+            else:
+                was_booted = False
+                # Watchdog 3: in shared mode, prevent com.android.bluetooth from crash-looping if bluetooth_on=1
+                if self._android_bt_setting() == "1":
+                    print("[fp5-appsupport-btd] Watchdog: shared mode active but Android bluetooth_on=1; disabling Android BT cleanly.", flush=True)
+                    self._waydroid_bt_control(False)
 
         if self.mode == "android":
             self.handoff("sailfish")

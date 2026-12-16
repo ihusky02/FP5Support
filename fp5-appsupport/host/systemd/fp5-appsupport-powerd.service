@@ -1,6 +1,6 @@
 [Unit]
 Description=FP5-AppSupport Sailfish MCE Power, Cgroup & CPU Governor for Android Container
-After=dbus.service mce.service waydroid-container.service
+After=dbus.service mce.service
 Wants=mce.service
 
 [Service]

@@ -92,9 +92,11 @@ chmod 0755 /usr/local/bin/fp5-*
 cp -a "${APP_DIR}/host/systemd/"*.service /etc/systemd/system/
 cp -a "${APP_DIR}/host/systemd/waydroid-container.service.d/10-after-connman.conf" \
       /etc/systemd/system/waydroid-container.service.d/10-after-connman.conf
-mkdir -p /usr/lib/systemd/user
+mkdir -p /usr/lib/systemd/user /usr/lib/systemd/user/waydroid-session.service.d
 cp -a "${APP_DIR}/host/systemd-user/"*.service /usr/lib/systemd/user/
-chmod 0644 /usr/lib/systemd/user/fp5-appsupport-mediad.service 2>/dev/null || true
+cp -a "${APP_DIR}/host/systemd-user/waydroid-session.service.d/10-fp5-restart.conf" \
+      /usr/lib/systemd/user/waydroid-session.service.d/10-fp5-restart.conf
+chmod 0644 /usr/lib/systemd/user/fp5-appsupport-mediad.service /usr/lib/systemd/user/waydroid-session.service.d/10-fp5-restart.conf 2>/dev/null || true
 cp -a "${APP_DIR}/host/desktop/"*.desktop /usr/share/applications/
 chmod 0644 /usr/share/applications/Waydroid.desktop /usr/share/applications/fp5-appsupport.desktop /usr/share/applications/android.hardware.graphics.composer@2.1-service.desktop 2>/dev/null || true
 

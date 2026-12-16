@@ -286,3 +286,14 @@ Because Android apps inside Waydroid do not publish MPRIS2 services on the Sailf
 ### Stale Launch-State Cleanup on Container Restart
 
 `fp5-appsupport start` and `fp5-appsupport stop` now clear `/run/fp5-appsupport/target_app` and `/run/fp5-appsupport/ready_app`, ensuring a restarted Waydroid `hwcomposer` never maps a stale fullscreen black Wayland surface over the Sailfish OS desktop before a user launches an Android app.
+
+### Boot, LXC Mount, and Bluetooth Handoff Hardening (`v0.1.5` — December 16, 2026)
+
+Several subtle failure modes that could prevent Waydroid or Bluetooth handoff from starting reliably after a reboot or radio toggle have been permanently fixed:
+
+- **Eliminated systemd boot ordering cycles:** `fp5-appsupport-camd.service`, `fp5-appsupport-notifd.service`, and `fp5-appsupport-powerd.service` no longer declare circular `After=graphical.target` / `After=waydroid-container.service` dependencies while installed under `multi-user.target`, preventing systemd from dropping host bridges on reboot. `waydroid-container.service` now orders after and `Wants=` all five host daemons cleanly, and `waydroid-session.service` gets a `Restart=on-failure` drop-in (`10-fp5-restart.conf`) to recover automatically from boot races.
+- **Self-healing LXC mounts (`fp5-appsupport ensure-mounts`):** Whenever Waydroid regenerates `config_nodes`, `ExecStartPre=/usr/local/bin/fp5-appsupport ensure-mounts` (plus a dedicated `config_fp5` include) automatically restores the `/run/fp5-appsupport` bind mount and clears stale `target_app`/`ready_app` before LXC boots. `fp5-appsupport-launch` also falls back to direct `waydroid app launch` if `poke.sock` is unavailable.
+- **Hardened Bluetooth handoff (`fp5-appsupport-btd`):**
+  - Unblocks Linux Bluetooth `rfkill` soft-blocks before opening `HCI_CHANNEL_USER` (preventing `ERFKILL` when Sailfish Bluetooth was toggled off) and detects the active `hciX` adapter index dynamically instead of assuming `hci0`.
+  - Redirects `fp5-bt-hci-proxy` logs to `/run/fp5-appsupport/bt-hci-proxy.log` (eliminating unread `stderr` pipe stalls), checks real `lxc-info` + `sys.boot_completed` state before invoking `waydroid shell`, and runs Android BT enable asynchronously outside the RPC lock.
+  - Adds a watchdog that keeps Android's `settings global bluetooth_on` synchronized with `shared` mode (`0`), preventing `com.android.bluetooth` from entering a `HidlStatus::SUCCESS` crash loop and triggering Android `RescueParty` / `zygote` restarts when `bt-hci.sock` is absent.
