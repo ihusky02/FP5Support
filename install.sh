@@ -92,6 +92,9 @@ chmod 0755 /usr/local/bin/fp5-*
 cp -a "${APP_DIR}/host/systemd/"*.service /etc/systemd/system/
 cp -a "${APP_DIR}/host/systemd/waydroid-container.service.d/10-after-connman.conf" \
       /etc/systemd/system/waydroid-container.service.d/10-after-connman.conf
+mkdir -p /usr/lib/systemd/user
+cp -a "${APP_DIR}/host/systemd-user/"*.service /usr/lib/systemd/user/
+chmod 0644 /usr/lib/systemd/user/fp5-appsupport-mediad.service 2>/dev/null || true
 cp -a "${APP_DIR}/host/desktop/"*.desktop /usr/share/applications/
 chmod 0644 /usr/share/applications/Waydroid.desktop /usr/share/applications/fp5-appsupport.desktop /usr/share/applications/android.hardware.graphics.composer@2.1-service.desktop 2>/dev/null || true
 
@@ -177,6 +180,12 @@ systemctl enable \
     fp5-appsupport-notifd.service \
     fp5-appsupport-powerd.service \
     fp5-appsupport-camd.service
+
+# Enable Sailfish OS MPRIS2 <-> Android MediaSession bridge for defaultuser (AVRCP headphone controls)
+DEF_USER="defaultuser"
+[ -d /home/defaultuser ] || DEF_USER="nemo"
+DEF_UID="$(id -u "$DEF_USER" 2>/dev/null || echo 100000)"
+su - "$DEF_USER" -c "XDG_RUNTIME_DIR=/run/user/${DEF_UID} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${DEF_UID}/dbus/user_bus_socket systemctl --user daemon-reload && XDG_RUNTIME_DIR=/run/user/${DEF_UID} DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/${DEF_UID}/dbus/user_bus_socket systemctl --user enable --now fp5-appsupport-mediad.service" 2>/dev/null || true
 
 /usr/local/bin/fp5-appsupport start
 for i in $(seq 1 45); do

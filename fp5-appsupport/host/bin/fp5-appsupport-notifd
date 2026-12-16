@@ -35,6 +35,7 @@ IGNORE_CONF_FILE = Path("/etc/fp5-appsupport-notif-ignore.conf")
 NOTIF_TCP_HOST = "0.0.0.0"
 NOTIF_TCP_PORT = 29472
 POKE_SOCK_PATH = Path("/run/fp5-appsupport/poke.sock")
+MEDIA_SOCK_PATH = Path("/run/fp5-appsupport/media.sock")
 TARGET_APP_FILE = Path("/run/fp5-appsupport/target_app")
 READY_APP_FILE = Path("/run/fp5-appsupport/ready_app")
 DISPLAY_STATE_FILE = Path("/run/fp5-appsupport/display_state")
@@ -58,6 +59,39 @@ LAST_SYNC_TS = 0.0
 ANDROID_WM_LOCK = threading.Lock()
 LAST_CLOSE_TS = 0.0
 APP_SWITCH_SEQ = 0
+
+MEDIA_LOCK = threading.Lock()
+MEDIA_CACHE_TS = 0.0
+MEDIA_CACHE_DATA: Dict[str, object] = {}
+MEDIA_APP_NAMES: Dict[str, str] = {
+    "com.google.android.apps.youtube.music": "YouTube Music",
+    "com.google.android.youtube": "YouTube",
+    "com.spotify.music": "Spotify",
+    "com.soundcloud.android": "SoundCloud",
+    "deezer.android.app": "Deezer",
+    "com.aspiro.tidal": "TIDAL",
+    "com.apple.android.music": "Apple Music",
+    "com.amazon.mp3": "Amazon Music",
+    "org.videolan.vlc": "VLC",
+    "com.maxmpz.audioplayer": "Poweramp",
+    "com.bandcamp.android": "Bandcamp",
+    "com.audible.application": "Audible",
+    "com.podcast.podcasts": "Podcasts",
+    "com.plexapp.android": "Plex",
+    "tv.plex.labs.plexamp": "Plexamp",
+    "org.mozilla.fennec_fdroid": "Fennec",
+    "org.chromium.chrome": "Cromite",
+}
+VALID_MEDIA_KEYS = {
+    "play",
+    "pause",
+    "play-pause",
+    "next",
+    "previous",
+    "stop",
+    "fast-forward",
+    "rewind",
+}
 
 
 def _is_ignored_pkg(pkg: str) -> bool:
@@ -553,6 +587,226 @@ def _poke_server_loop() -> None:
         pass
 
 
+def _parse_android_media_session(raw: str) -> Dict[str, object]:
+    """Parse `dumpsys media_session` into a normalized playback state dictionary."""
+    result: Dict[str, object] = {
+        "available": True,
+        "active": False,
+        "package": "",
+        "app": "",
+        "playing": False,
+        "playbackStatus": "Stopped",
+        "title": "",
+        "artist": "",
+        "album": "",
+    }
+    if not raw:
+        return result
+
+    # Prefer the active Media button session if present (excluding telecom)
+    pref_pkg = ""
+    mb = re.search(r"Media button session is\s+([a-zA-Z0-9._]+)/", raw)
+    if mb and mb.group(1) != "com.android.server.telecom":
+        pref_pkg = mb.group(1)
+
+    stack_idx = raw.find("Sessions Stack -")
+    body = raw[stack_idx:] if stack_idx >= 0 else raw
+
+    # Split per session block (each session has ownerPid=...)
+    blocks = re.split(r"\n\s{4}(?=\S+[^\n]*\(userId=0\))", body)
+    candidates: List[Dict[str, object]] = []
+    for blk in blocks:
+        pm = re.search(r"package=([a-zA-Z0-9._]+)", blk)
+        if not pm:
+            continue
+        pkg = pm.group(1)
+        if pkg == "com.android.server.telecom":
+            continue
+        active = "active=true" in blk
+        sm = re.search(r"PlaybackState\s*\{state=(\d+)", blk)
+        st_code = int(sm.group(1)) if sm else 0
+        # Android PlaybackState: 3=PLAYING, 2=PAUSED, 6=BUFFERING, 8=CONNECTING
+        playing = st_code == 3
+        if st_code == 3:
+            pb_status = "Playing"
+        elif st_code in (2, 6, 8):
+            pb_status = "Paused"
+        else:
+            pb_status = "Stopped"
+
+        title = ""
+        artist = ""
+        album = ""
+        mm = re.search(r"metadata:\s*size=\d+,\s*description=([^\n]+)", blk)
+        if mm:
+            desc = mm.group(1).strip()
+            parts = [p.strip() for p in desc.split(",")]
+            if len(parts) >= 1 and parts[0] and parts[0].lower() != "null":
+                title = parts[0]
+            if len(parts) >= 2 and parts[1] and parts[1].lower() != "null":
+                artist = parts[1]
+            if len(parts) >= 3 and parts[2] and parts[2].lower() != "null":
+                album = parts[2]
+
+        app_name = MEDIA_APP_NAMES.get(pkg) or pkg.split(".")[-1].replace("_", " ").capitalize()
+        candidates.append(
+            {
+                "available": True,
+                "active": active or bool(title) or st_code in (2, 3, 6, 8),
+                "package": pkg,
+                "app": app_name,
+                "playing": playing,
+                "playbackStatus": pb_status,
+                "title": title,
+                "artist": artist,
+                "album": album,
+                "_score": (4 if playing else 0) + (2 if pkg == pref_pkg else 0) + (1 if active else 0),
+            }
+        )
+
+    if not candidates:
+        return result
+
+    candidates.sort(key=lambda c: int(c["_score"]), reverse=True)
+    best = dict(candidates[0])
+    best.pop("_score", None)
+    return best
+
+
+def query_android_media_session(force: bool = False) -> Dict[str, object]:
+    global MEDIA_CACHE_TS, MEDIA_CACHE_DATA
+    now = time.monotonic()
+    with MEDIA_LOCK:
+        if not force and MEDIA_CACHE_DATA and (now - MEDIA_CACHE_TS) < 1.2:
+            return dict(MEDIA_CACHE_DATA)
+    try:
+        res = subprocess.run(
+            ["waydroid", "shell", "--", "dumpsys", "media_session"],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout:
+            data = _parse_android_media_session(res.stdout)
+        else:
+            data = {
+                "available": False,
+                "active": False,
+                "package": "",
+                "app": "",
+                "playing": False,
+                "playbackStatus": "Stopped",
+                "title": "",
+                "artist": "",
+                "album": "",
+            }
+    except Exception:
+        data = {
+            "available": False,
+            "active": False,
+            "package": "",
+            "app": "",
+            "playing": False,
+            "playbackStatus": "Stopped",
+            "title": "",
+            "artist": "",
+            "album": "",
+        }
+    with MEDIA_LOCK:
+        MEDIA_CACHE_TS = time.monotonic()
+        MEDIA_CACHE_DATA = dict(data)
+    return data
+
+
+def dispatch_android_media(key: str) -> Dict[str, object]:
+    global MEDIA_CACHE_TS
+    k = (key or "").strip().lower()
+    if k not in VALID_MEDIA_KEYS:
+        out = query_android_media_session(force=False)
+        out["ok"] = False
+        out["error"] = f"invalid key: {k}"
+        return out
+    try:
+        subprocess.run(
+            ["waydroid", "shell", "--", "cmd", "media_session", "dispatch", k],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+            check=False,
+        )
+    except Exception:
+        pass
+    with MEDIA_LOCK:
+        MEDIA_CACHE_TS = 0.0
+    time.sleep(0.18)
+    out = query_android_media_session(force=True)
+    out["ok"] = True
+    out["dispatched"] = k
+    return out
+
+
+def _handle_media_client(conn: socket.socket) -> None:
+    try:
+        conn.settimeout(4.0)
+        raw = b""
+        while len(raw) < 4096:
+            chunk = conn.recv(1024)
+            if not chunk:
+                break
+            raw += chunk
+            if b"\n" in raw:
+                break
+        line = raw.decode("utf-8", errors="ignore").strip().splitlines()[0] if raw.strip() else "{}"
+        try:
+            req = json.loads(line) if line.startswith("{") else {"cmd": line}
+        except json.JSONDecodeError:
+            req = {"cmd": "status"}
+        cmd = str(req.get("cmd", "status")).strip().lower()
+        if cmd == "dispatch":
+            resp = dispatch_android_media(str(req.get("key", "")))
+        else:
+            resp = query_android_media_session(force=bool(req.get("force", False)))
+        conn.sendall((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def _media_server_loop() -> None:
+    MEDIA_SOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        MEDIA_SOCK_PATH.unlink()
+    except OSError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(MEDIA_SOCK_PATH))
+    os.chmod(str(MEDIA_SOCK_PATH), 0o666)
+    srv.listen(16)
+    srv.settimeout(1.0)
+    print(f"[fp5-appsupport-notifd] Listening for Android media controls on {MEDIA_SOCK_PATH}", flush=True)
+    while not STOP:
+        try:
+            conn, _ = srv.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            if STOP:
+                break
+            time.sleep(0.5)
+            continue
+        threading.Thread(target=_handle_media_client, args=(conn,), daemon=True).start()
+    try:
+        srv.close()
+        MEDIA_SOCK_PATH.unlink()
+    except OSError:
+        pass
+
+
 def _apps_dir_signature() -> Tuple[float, int]:
     try:
         st = ANDROID_APPS_DIR.stat()
@@ -660,6 +914,8 @@ def main() -> int:
     srv_thread.start()
     poke_thread = threading.Thread(target=_poke_server_loop, daemon=True)
     poke_thread.start()
+    media_thread = threading.Thread(target=_media_server_loop, daemon=True)
+    media_thread.start()
 
     print("[fp5-appsupport-notifd] Started Sailfish OS Lipstick notification & app-sync bridge.", flush=True)
     # Wait briefly for Android listener to say hello on startup

@@ -182,10 +182,29 @@ class BluetoothBridge:
         RUN_DIR.mkdir(parents=True, exist_ok=True)
         STATE_FILE.write_text(json.dumps({"mode": self.mode, "ts": time.time()}) + "\n", encoding="utf-8")
 
+    def _waydroid_bt_control(self, enable: bool) -> None:
+        """Cleanly enable or disable native Android Bluetooth inside Waydroid."""
+        chk = run_cmd(["systemctl", "is-active", "waydroid-container.service"], timeout=4)
+        if chk.returncode != 0 or chk.stdout.strip() != "active":
+            return
+        if enable:
+            # Ensure com.android.bluetooth has runtime BT/location permissions granted
+            grant_cmd = (
+                "for p in BLUETOOTH_CONNECT BLUETOOTH_SCAN BLUETOOTH_ADVERTISE "
+                "ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION POST_NOTIFICATIONS; do "
+                "pm grant com.android.bluetooth android.permission.$p 2>/dev/null || true; "
+                "done; svc bluetooth enable"
+            )
+            run_cmd(["waydroid", "shell", "--", "sh", "-c", grant_cmd], timeout=12)
+        else:
+            run_cmd(["waydroid", "shell", "--", "svc", "bluetooth", "disable"], timeout=10)
+            time.sleep(1.5)
+
     def handoff(self, target: str) -> Dict[str, Any]:
         with self.lock:
             if target == "android":
                 if self.mode == "android" and self.hci_proc and self.hci_proc.poll() is None:
+                    self._waydroid_bt_control(True)
                     return self.snapshot()
                 run_cmd(["systemctl", "start", "bluebinder.service"], timeout=10)
                 run_cmd(["systemctl", "stop", "bluetooth.service"], timeout=10)
@@ -201,6 +220,7 @@ class BluetoothBridge:
                     if self.hci_proc.poll() is None:
                         self.mode = "android"
                         self._save_state()
+                        self._waydroid_bt_control(True)
                     else:
                         run_cmd(["systemctl", "start", "bluetooth.service"], timeout=10)
                         self.mode = "shared"
@@ -208,6 +228,7 @@ class BluetoothBridge:
                     run_cmd(["systemctl", "start", "bluetooth.service"], timeout=10)
                     self.mode = "shared"
             else:
+                self._waydroid_bt_control(False)
                 if self.hci_proc and self.hci_proc.poll() is None:
                     self.hci_proc.terminate()
                     try:
@@ -221,6 +242,9 @@ class BluetoothBridge:
                     pass
                 run_cmd(["systemctl", "start", "bluebinder.service"], timeout=10)
                 run_cmd(["systemctl", "start", "bluetooth.service"], timeout=10)
+                time.sleep(0.6)
+                run_cmd(["connmanctl", "enable", "bluetooth"], timeout=4)
+                self._set_bt_powered(True)
                 self.mode = "shared"
                 self._save_state()
         snap = self.snapshot()

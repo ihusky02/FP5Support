@@ -1,0 +1,13 @@
+[Unit]
+Description=FP5-AppSupport Sailfish MPRIS2 <-> Android MediaSession Bridge
+After=mpris-proxy.service dbus.socket
+Wants=mpris-proxy.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/fp5-appsupport-mediad
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=post-user-session.target

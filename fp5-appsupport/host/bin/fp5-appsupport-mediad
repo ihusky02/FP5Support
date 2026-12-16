@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""fp5-appsupport-mediad - Sailfish OS MPRIS2 <-> Android MediaSession Bridge.
+
+Exposes active Waydroid/Android media players (YouTube Music, Spotify, YouTube,
+VLC, etc.) as an MPRIS2 player (`org.mpris.MediaPlayer2.fp5_android`) on the
+Sailfish OS user session D-Bus.
+
+Because Sailfish OS runs BlueZ's `mpris-proxy`, publishing this MPRIS2 player
+automatically routes physical Bluetooth headphone AVRCP gestures (Galaxy Buds3
+Pro single pinch = Play/Pause, double pinch = Next, triple pinch = Previous)
+AND Sailfish OS Lockscreen / Events View media controls straight to Android!
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import socket
+from pathlib import Path
+from typing import Any, Dict
+
+import dbus
+import dbus.mainloop.glib
+import dbus.service
+from gi.repository import GLib
+
+MEDIA_SOCK_PATH = Path("/run/fp5-appsupport/media.sock")
+DISPLAY_STATE_FILE = Path("/run/fp5-appsupport/display_state")
+CONFIG_ENABLE_FILE = Path.home() / ".config" / "harbour-galaxybuds" / "android_media_enabled"
+
+MPRIS_BUS_NAME = "org.mpris.MediaPlayer2.fp5_android"
+MPRIS_PATH = "/org/mpris/MediaPlayer2"
+MPRIS_IFACE = "org.mpris.MediaPlayer2"
+MPRIS_PLAYER_IFACE = "org.mpris.MediaPlayer2.Player"
+PROPS_IFACE = "org.freedesktop.DBus.Properties"
+
+
+def _bridge_enabled() -> bool:
+    try:
+        if CONFIG_ENABLE_FILE.is_file():
+            val = CONFIG_ENABLE_FILE.read_text(encoding="utf-8", errors="ignore").strip().lower()
+            return val not in ("0", "false", "off", "no")
+    except OSError:
+        pass
+    return True
+
+
+def _display_is_on() -> bool:
+    try:
+        if DISPLAY_STATE_FILE.is_file():
+            return DISPLAY_STATE_FILE.read_text(encoding="utf-8", errors="ignore").strip() != "off"
+    except OSError:
+        pass
+    return True
+
+
+def _media_rpc(req: Dict[str, Any]) -> Dict[str, Any]:
+    if not MEDIA_SOCK_PATH.exists():
+        return {"available": False, "active": False}
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(3.5)
+        s.connect(str(MEDIA_SOCK_PATH))
+        s.sendall((json.dumps(req) + "\n").encode("utf-8"))
+        data = b""
+        while len(data) < 16384:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+            if b"\n" in data:
+                break
+        s.close()
+        if data:
+            return json.loads(data.decode("utf-8", errors="ignore").splitlines()[0])
+    except Exception:
+        pass
+    return {"available": False, "active": False}
+
+
+def _native_sailfish_player_is_playing(bus: dbus.SessionBus) -> bool:
+    """Return True if another native Sailfish MPRIS2 player is actively playing."""
+    try:
+        dbus_obj = bus.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus")
+        names = dbus.Interface(dbus_obj, "org.freedesktop.DBus").ListNames()
+        for name in names:
+            s_name = str(name)
+            if not s_name.startswith("org.mpris.MediaPlayer2.") or s_name == MPRIS_BUS_NAME:
+                continue
+            try:
+                obj = bus.get_object(s_name, MPRIS_PATH)
+                props = dbus.Interface(obj, PROPS_IFACE)
+                st = str(props.Get(MPRIS_PLAYER_IFACE, "PlaybackStatus"))
+                if st == "Playing":
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return False
+
+
+class AndroidMprisPlayer(dbus.service.Object):
+    def __init__(self, bus: dbus.SessionBus) -> None:
+        self._bus = bus
+        self._bus_name = None
+        self._registered = False
+        self._state: Dict[str, Any] = {
+            "active": False,
+            "app": "Android Media",
+            "package": "",
+            "playing": False,
+            "playbackStatus": "Stopped",
+            "title": "",
+            "artist": "",
+            "album": "",
+        }
+        super().__init__(bus, MPRIS_PATH)
+
+    def ensure_published(self) -> None:
+        if self._registered:
+            return
+        try:
+            self._bus_name = dbus.service.BusName(MPRIS_BUS_NAME, self._bus, do_not_queue=True)
+            self._registered = True
+            print(f"[fp5-appsupport-mediad] Published {MPRIS_BUS_NAME} for AVRCP / MPRIS2", flush=True)
+        except Exception as exc:
+            print(f"[fp5-appsupport-mediad] Could not claim {MPRIS_BUS_NAME}: {exc}", flush=True)
+
+    def unpublish(self) -> None:
+        if not self._registered:
+            return
+        try:
+            self._bus.release_name(MPRIS_BUS_NAME)
+        except Exception:
+            pass
+        self._bus_name = None
+        self._registered = False
+        print(f"[fp5-appsupport-mediad] Unpublished {MPRIS_BUS_NAME}", flush=True)
+
+    def _build_metadata(self, st: Dict[str, Any]) -> dbus.Dictionary:
+        title = str(st.get("title") or st.get("app") or "Android Media")
+        artist = str(st.get("artist") or "")
+        album = str(st.get("album") or "")
+        meta = dbus.Dictionary(
+            {
+                "mpris:trackid": dbus.ObjectPath("/org/mpris/MediaPlayer2/fp5_android/track/1"),
+                "xesam:title": dbus.String(title),
+            },
+            signature="sv",
+        )
+        if artist:
+            meta["xesam:artist"] = dbus.Array([dbus.String(artist)], signature="s")
+        if album:
+            meta["xesam:album"] = dbus.String(album)
+        return meta
+
+    def _root_props(self) -> dbus.Dictionary:
+        identity = str(self._state.get("app") or "Android Media")
+        return dbus.Dictionary(
+            {
+                "CanQuit": dbus.Boolean(False),
+                "CanRaise": dbus.Boolean(False),
+                "HasTrackList": dbus.Boolean(False),
+                "Identity": dbus.String(identity),
+                "DesktopEntry": dbus.String("harbour-galaxybuds"),
+                "SupportedUriSchemes": dbus.Array([], signature="s"),
+                "SupportedMimeTypes": dbus.Array([], signature="s"),
+            },
+            signature="sv",
+        )
+
+    def _player_props(self) -> dbus.Dictionary:
+        pb = str(self._state.get("playbackStatus") or "Stopped")
+        if pb not in ("Playing", "Paused", "Stopped"):
+            pb = "Stopped"
+        return dbus.Dictionary(
+            {
+                "PlaybackStatus": dbus.String(pb),
+                "LoopStatus": dbus.String("None"),
+                "Rate": dbus.Double(1.0),
+                "Shuffle": dbus.Boolean(False),
+                "Metadata": self._build_metadata(self._state),
+                "Volume": dbus.Double(1.0),
+                "Position": dbus.Int64(0),
+                "MinimumRate": dbus.Double(1.0),
+                "MaximumRate": dbus.Double(1.0),
+                "CanGoNext": dbus.Boolean(True),
+                "CanGoPrevious": dbus.Boolean(True),
+                "CanPlay": dbus.Boolean(True),
+                "CanPause": dbus.Boolean(True),
+                "CanSeek": dbus.Boolean(False),
+                "CanControl": dbus.Boolean(True),
+            },
+            signature="sv",
+        )
+
+    def update_from_android(self, new_st: Dict[str, Any]) -> None:
+        old_identity = self._state.get("app")
+        old_pb = self._state.get("playbackStatus")
+        old_meta = (self._state.get("title"), self._state.get("artist"), self._state.get("album"))
+
+        self._state = new_st
+        if not self._registered:
+            return
+
+        if new_st.get("app") != old_identity:
+            self.PropertiesChanged(
+                MPRIS_IFACE,
+                dbus.Dictionary({"Identity": dbus.String(str(new_st.get("app") or "Android Media"))}, signature="sv"),
+                dbus.Array([], signature="s"),
+            )
+
+        changed_player: Dict[str, Any] = {}
+        if new_st.get("playbackStatus") != old_pb:
+            changed_player["PlaybackStatus"] = dbus.String(str(new_st.get("playbackStatus") or "Stopped"))
+        new_meta = (new_st.get("title"), new_st.get("artist"), new_st.get("album"))
+        if new_meta != old_meta:
+            changed_player["Metadata"] = self._build_metadata(new_st)
+        if changed_player:
+            self.PropertiesChanged(
+                MPRIS_PLAYER_IFACE,
+                dbus.Dictionary(changed_player, signature="sv"),
+                dbus.Array([], signature="s"),
+            )
+
+    def _dispatch(self, key: str) -> None:
+        print(f"[fp5-appsupport-mediad] AVRCP/MPRIS -> Android dispatch({key})", flush=True)
+        st = _media_rpc({"cmd": "dispatch", "key": key})
+        if st.get("available"):
+            self.update_from_android(st)
+
+    # --- org.freedesktop.DBus.Properties ---
+
+    @dbus.service.method(PROPS_IFACE, in_signature="ss", out_signature="v")
+    def Get(self, iface, prop):
+        props = self.GetAll(iface)
+        if prop in props:
+            return props[prop]
+        raise dbus.exceptions.DBusException(f"Unknown property {iface}.{prop}")
+
+    @dbus.service.method(PROPS_IFACE, in_signature="s", out_signature="a{sv}")
+    def GetAll(self, iface):
+        if iface == MPRIS_IFACE:
+            return self._root_props()
+        if iface == MPRIS_PLAYER_IFACE:
+            return self._player_props()
+        return dbus.Dictionary({}, signature="sv")
+
+    @dbus.service.method(PROPS_IFACE, in_signature="ssv", out_signature="")
+    def Set(self, iface, prop, value):
+        pass
+
+    @dbus.service.signal(PROPS_IFACE, signature="sa{sv}as")
+    def PropertiesChanged(self, iface, changed, invalidated):
+        pass
+
+    # --- org.mpris.MediaPlayer2 ---
+
+    @dbus.service.method(MPRIS_IFACE, in_signature="", out_signature="")
+    def Raise(self):
+        pass
+
+    @dbus.service.method(MPRIS_IFACE, in_signature="", out_signature="")
+    def Quit(self):
+        pass
+
+    # --- org.mpris.MediaPlayer2.Player ---
+
+    @dbus.service.method(MPRIS_PLAYER_IFACE, in_signature="", out_signature="")
+    def Play(self):
+        self._dispatch("play")
+
+    @dbus.service.method(MPRIS_PLAYER_IFACE, in_signature="", out_signature="")
+    def Pause(self):
+        self._dispatch("pause")
+
+    @dbus.service.method(MPRIS_PLAYER_IFACE, in_signature="", out_signature="")
+    def PlayPause(self):
+        self._dispatch("play-pause")
+
+    @dbus.service.method(MPRIS_PLAYER_IFACE, in_signature="", out_signature="")
+    def Stop(self):
+        self._dispatch("stop")
+
+    @dbus.service.method(MPRIS_PLAYER_IFACE, in_signature="", out_signature="")
+    def Next(self):
+        self._dispatch("next")
+
+    @dbus.service.method(MPRIS_PLAYER_IFACE, in_signature="", out_signature="")
+    def Previous(self):
+        self._dispatch("previous")
+
+    @dbus.service.method(MPRIS_PLAYER_IFACE, in_signature="x", out_signature="")
+    def Seek(self, offset):
+        self._dispatch("fast-forward" if offset >= 0 else "rewind")
+
+    @dbus.service.method(MPRIS_PLAYER_IFACE, in_signature="ox", out_signature="")
+    def SetPosition(self, track_id, position):
+        pass
+
+    @dbus.service.method(MPRIS_PLAYER_IFACE, in_signature="s", out_signature="")
+    def OpenUri(self, uri):
+        pass
+
+
+def main() -> int:
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    player = AndroidMprisPlayer(bus)
+    loop = GLib.MainLoop()
+
+    def _quit(*_args: Any) -> None:
+        player.unpublish()
+        loop.quit()
+
+    signal.signal(signal.SIGINT, _quit)
+    signal.signal(signal.SIGTERM, _quit)
+
+    def _tick() -> bool:
+        try:
+            if not _bridge_enabled() or _native_sailfish_player_is_playing(bus):
+                player.unpublish()
+                GLib.timeout_add_seconds(3, _tick)
+                return False
+
+            st = _media_rpc({"cmd": "status"})
+            if st.get("available") and st.get("active"):
+                player.ensure_published()
+                player.update_from_android(st)
+                delay = 2 if (st.get("playing") or _display_is_on()) else 6
+            else:
+                player.unpublish()
+                delay = 3 if _display_is_on() else 8
+        except Exception:
+            delay = 5
+        GLib.timeout_add_seconds(delay, _tick)
+        return False
+
+    GLib.timeout_add(300, _tick)
+    print("[fp5-appsupport-mediad] Started Sailfish MPRIS2 <-> Android MediaSession bridge.", flush=True)
+    loop.run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

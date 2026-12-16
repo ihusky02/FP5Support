@@ -1,4 +1,3 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * fp5-bt-hci-proxy.c - Low-level Bluetooth H4 HCI User-Channel / VHCI Bridge
  * for Fairphone 5 Sailfish OS (FP5-AppSupport).
@@ -231,7 +230,7 @@ static int run_server(uint16_t dev_id, const char *sock_path) {
         close(hci_fd);
         return 1;
     }
-    chmod(sock_path, 0660);
+    chmod(sock_path, 0666);
 
     if (listen(srv, 4) < 0) {
         perror("listen");

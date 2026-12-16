@@ -1,0 +1,5 @@
+service fp5.bluetooth-1-0 /system/bin/hw/android.hardware.bluetooth@1.0-service.fp5
+    interface android.hardware.bluetooth@1.0::IBluetoothHci default
+    class hal
+    user bluetooth
+    group bluetooth

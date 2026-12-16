@@ -570,6 +570,7 @@ cmd_grant_bridge() {
 cmd_start() {
     need_root "$@"
     log "Uruchamiam FP5-AppSupport (kontener + mostki GPS, Bluetooth i powiadomien)..."
+    rm -f /run/fp5-appsupport/target_app /run/fp5-appsupport/ready_app
     configure_lxc_hardware_mounts
     systemctl start fp5-appsupport-gpsd.service fp5-appsupport-btd.service fp5-appsupport-notifd.service fp5-appsupport-powerd.service fp5-appsupport-camd.service waydroid-container.service || true
     su - "$DEF_USER" -c "XDG_RUNTIME_DIR=/run/user/100000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/100000/dbus/user_bus_socket systemctl --user start waydroid-session.service" 2>/dev/null || true
@@ -579,6 +580,7 @@ cmd_start() {
 cmd_stop() {
     need_root "$@"
     log "Zatrzymuje FP5-AppSupport i przywracam Bluetooth do Sailfish OS..."
+    rm -f /run/fp5-appsupport/target_app /run/fp5-appsupport/ready_app
     fp5-appsupport-btd handoff sailfish >/dev/null 2>&1 || true
     su - "$DEF_USER" -c "XDG_RUNTIME_DIR=/run/user/100000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/100000/dbus/user_bus_socket systemctl --user stop waydroid-session.service" 2>/dev/null || true
     su - "$DEF_USER" -c "waydroid session stop" 2>/dev/null || true

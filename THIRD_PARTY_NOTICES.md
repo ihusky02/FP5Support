@@ -12,6 +12,7 @@ Corresponding source code is bundled directly inside this repository for every c
 - `fp5-appsupport/host/prebuilt/cam/libfp5_v4l2_cam.so` ← `fp5-appsupport/host/src/fp5_v4l2_cam.c`
 - `fp5-appsupport/host/prebuilt/wifi/libfp5_connman_wpa3.so` ← `fp5-appsupport/host/src/fp5_connman_wpa3.c`
 - `fp5-appsupport/host/bin/fp5-bt-hci-proxy` ← `fp5-appsupport/host/src/bt-hci-proxy/`
+- `fp5-appsupport/overlay/system/bin/hw/android.hardware.bluetooth@1.0-service.fp5` ← `fp5-appsupport/host/src/bt-hal/fp5-bluetooth-hal.c`
 - `fp5-appsupport/android-bridge/FP5AppSupportBridge.apk` ← `fp5-appsupport/android-bridge/src/`
 
 ---
@@ -23,6 +24,12 @@ Corresponding source code is bundled directly inside this repository for every c
 - **Version:** Mesa 26.0.0-devel (`git-5ac41be677`, Freedreno Turnip KGSL Vulkan driver for Qualcomm Adreno 643L)
 - **License:** MIT License (see [`LICENSES/MIT-Mesa.txt`](LICENSES/MIT-Mesa.txt))
 - **Upstream source:** https://gitlab.freedesktop.org/mesa/mesa
+
+### AOSP Android 13 Bluetooth System Service (`com.android.btservices`)
+- **Components:** `fp5-appsupport/overlay/system/apex/com.android.btservices/app/Bluetooth/Bluetooth.apk` and `lib64/libbluetooth_jni.so` (patched in 3 `timerfd_create` call sites from `CLOCK_BOOTTIME_ALARM` to `CLOCK_BOOTTIME` for unprivileged LXC execution)
+- **Version:** AOSP Android 13 (`API 33`, `arm64-v8a`)
+- **License:** Apache License 2.0 (`Apache-2.0`)
+- **Upstream source:** https://android.googlesource.com/platform/packages/modules/Bluetooth
 
 ### GalaxyBudsClient Protocol Reference (`harbour-galaxybuds`)
 - **Component:** `harbour-galaxybuds/`
