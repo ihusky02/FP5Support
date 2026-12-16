@@ -2,7 +2,9 @@
 
 Open-source Android compatibility layer (`FP5-AppSupport`), Adreno 643L GPU acceleration, dual-camera bridge, Wi-Fi 6 WPA3-SAE fix, and native Galaxy Buds3 Pro Silica app for the **Fairphone 5 running Sailfish OS 5**.
 
-> **Development Version (`v0.1.1`):** This project is under active development. Core everyday features are tested on real Fairphone 5 hardware, but it is still a work-in-progress community release—back up important data before installing and expect occasional rough edges or breaking updates.
+> **Development Version (`v0.1.2`):** This project is under active development. Core everyday features are tested on real Fairphone 5 hardware, but it is still a work-in-progress community release—back up important data before installing and expect occasional rough edges or breaking updates.
+>
+> **Latest Update (`v0.1.2` — December 16, 2026):** Updated bundled `harbour-galaxybuds` to `v0.2.0`, fixing `NameError: name 'buds_backend' is not defined` and empty Bluetooth device lists on phones without `python3-dbus`/`python3-gobject`, and adding double-pinch (next track) and triple-pinch (previous track) gesture toggles. To update without reinstalling Android, run `git pull` inside your `FP5Support` folder and execute `./install.sh 192.168.2.15 --skip-waydroid-init` from your PC (or `devel-su ./install.sh --local --skip-waydroid-init` on the phone). To update only the Galaxy Buds app, simply run `./harbour-galaxybuds/install.sh root@192.168.2.15` (or `devel-su ./harbour-galaxybuds/install.sh` on the phone).
 
 ---
 
