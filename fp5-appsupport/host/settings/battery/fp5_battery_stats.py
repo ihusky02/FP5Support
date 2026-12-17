@@ -56,6 +56,19 @@ _KERNEL_SKIP_PREFIXES = (
 
 def _is_polish() -> bool:
     lang = (os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or "").lower()
+    if not lang or lang in ("c", "posix"):
+        for p in (Path("/etc/locale.conf"), Path("/var/lib/environment/nemo/locale.conf")):
+            try:
+                if p.is_file():
+                    for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                        s = line.strip()
+                        if s.startswith("LANG="):
+                            lang = s.split("=", 1)[1].strip().strip('"').strip("'").lower()
+                            break
+            except OSError:
+                pass
+            if lang:
+                break
     return lang.startswith("pl")
 
 
@@ -321,7 +334,7 @@ def _read_proc_snapshot() -> Dict[int, Tuple[int, float, str, str, bool]]:
 def _compute_top_processes(limit: int = 5, pl: bool = True) -> List[Dict[str, Any]]:
     hz = float(os.sysconf("SC_CLK_TCK") or 100)
     s1 = _read_proc_snapshot()
-    sample_dt = 0.35
+    sample_dt = 0.15
     time.sleep(sample_dt)
     s2 = _read_proc_snapshot()
 

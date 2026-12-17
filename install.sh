@@ -122,6 +122,19 @@ if [ -d "${APP_DIR}/host/settings/battery" ]; then
     chmod 0644 /usr/share/jolla-settings/pages/battery/mainpage.qml /usr/share/jolla-settings/pages/battery/fp5_battery_stats.py
 fi
 
+# Fairphone 5 hardware Double-Tap to Wake (managed safely while display ON by fp5-appsupport-powerd + Settings -> Gestures)
+rm -f /etc/mce/60-doubletap-fp5.ini
+mcetool --set-doubletap-mode=show-unlock-screen 2>/dev/null || true
+mcetool --set-doubletap-wakeup=proximity 2>/dev/null || true
+if [ -f "${APP_DIR}/host/settings/gestures/gestures.qml" ]; then
+    mkdir -p /usr/share/jolla-settings/pages/gestures
+    if [ -f /usr/share/jolla-settings/pages/gestures/gestures.qml ] && [ ! -f /usr/share/jolla-settings/pages/gestures/gestures.qml.orig ]; then
+        cp -a /usr/share/jolla-settings/pages/gestures/gestures.qml /usr/share/jolla-settings/pages/gestures/gestures.qml.orig
+    fi
+    cp -a "${APP_DIR}/host/settings/gestures/gestures.qml" /usr/share/jolla-settings/pages/gestures/gestures.qml
+    chmod 0644 /usr/share/jolla-settings/pages/gestures/gestures.qml
+fi
+
 # Native Sailfish OS Lockscreen / Home incoming VoIP call UI (WhatsApp / Telegram / Signal)
 if [ -d "${APP_DIR}/host/call-ui" ]; then
     mkdir -p /usr/share/fp5-call-ui/qml

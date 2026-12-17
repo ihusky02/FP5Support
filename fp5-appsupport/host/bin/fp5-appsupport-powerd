@@ -20,12 +20,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import select
 import signal
+import struct
 import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 try:
     import dbus
@@ -38,6 +40,11 @@ POWER_STATE_FILE = RUN_DIR / "power_state"
 CALL_RINGING_FILE = RUN_DIR / "call_ringing"
 BATTERY_HISTORY_FILE = Path("/var/lib/fp5-appsupport/battery_history.json")
 BATTERY_SYSFS_DIR = Path("/sys/class/power_supply/battery")
+GOODIX_DT2W_PATH = Path("/sys/devices/platform/goodix_ts.0/gesture/double_en")
+LOCALE_CONF_PATHS = (Path("/etc/locale.conf"), Path("/var/lib/environment/nemo/locale.conf"))
+WAYDROID_CFG_PATH = Path("/var/lib/waydroid/waydroid.cfg")
+_LAST_SYNCED_LOCALE = ""
+_LAST_LOCALE_MTIME = -1.0
 
 VOIP_DOZE_WHITELIST = (
     "com.whatsapp",
@@ -261,6 +268,61 @@ class BatteryHistoryLogger:
             self._persist_locked()
 
 
+def _find_goodix_event_dev() -> Optional[str]:
+    """Dynamically locate /dev/input/eventX for Fairphone 5's goodix_ts touchscreen."""
+    try:
+        for ev in sorted(Path("/sys/class/input").glob("event*")):
+            name_f = ev / "device" / "name"
+            if name_f.is_file() and name_f.read_text(encoding="utf-8", errors="ignore").strip() == "goodix_ts":
+                dev = f"/dev/input/{ev.name}"
+                if os.path.exists(dev):
+                    return dev
+    except OSError:
+        pass
+    return None
+
+
+def _get_mce_doubletap_enabled() -> bool:
+    """Query MCE /system/osso/dsm/doubletap/mode (0=disabled, 1/2=enabled)."""
+    try:
+        res = subprocess.run(
+            [
+                "dbus-send",
+                "--system",
+                "--print-reply",
+                "--dest=com.nokia.mce",
+                "/com/nokia/mce/request",
+                "com.nokia.mce.request.get_config",
+                "string:/system/osso/dsm/doubletap/mode",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        m = re.search(r"int32\s+(\d+)", res.stdout or "")
+        if m:
+            return int(m.group(1)) != 0
+    except Exception:
+        pass
+    return True
+
+
+def _apply_goodix_dt2w_safe(enabled: bool, display_state: str) -> bool:
+    """Safely configure Fairphone 5 Goodix GT9897S hardware DT2W ONLY while display is ON.
+
+    Goodix's kernel driver must see double_en BEFORE display suspend so enable_irq_wake
+    and disable_irq_wake remain balanced and SPI resume never fails.
+    """
+    if display_state != "on" or not GOODIX_DT2W_PATH.is_file():
+        return False
+    val = "1" if enabled else "0"
+    ok = _write_sysfs(GOODIX_DT2W_PATH, val)
+    if ok:
+        print(f"[fp5-appsupport-powerd] Goodix hardware DT2W -> {val} (applied safely while display ON).", flush=True)
+    return ok
+
+
 def get_initial_display_status() -> str:
     try:
         res = subprocess.run(
@@ -366,6 +428,108 @@ def _ensure_voip_doze_whitelist() -> None:
         )
         print("[fp5-appsupport-powerd] Verified Android Deep Doze whitelist for VoIP apps.", flush=True)
     except Exception:
+        pass
+
+
+def _read_sailfish_locale_bcp47() -> Tuple[str, float]:
+    """Read active Sailfish OS locale from /etc/locale.conf and return (BCP-47 tag, mtime)."""
+    best_mtime = 0.0
+    raw_lang = ""
+    for p in LOCALE_CONF_PATHS:
+        try:
+            if not p.is_file():
+                continue
+            st = p.stat()
+            if st.st_mtime > best_mtime:
+                best_mtime = st.st_mtime
+            for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = line.strip()
+                if s.startswith("LANG=") or s.startswith("LC_ALL="):
+                    val = s.split("=", 1)[1].strip().strip('"').strip("'")
+                    if val and val.upper() not in ("C", "POSIX"):
+                        raw_lang = val
+                        break
+            if raw_lang:
+                break
+        except OSError:
+            continue
+    if not raw_lang:
+        raw_lang = (os.environ.get("LANG") or "en_US").strip()
+    clean = raw_lang.split(".", 1)[0].split("@", 1)[0].strip()
+    if not clean or clean.upper() in ("C", "POSIX"):
+        return "en-US", best_mtime
+    if "_" in clean:
+        lang, region = clean.split("_", 1)
+        return f"{lang.lower()}-{region.upper()}", best_mtime
+    return clean.lower(), best_mtime
+
+
+def _sync_android_locale_with_sailfish(force: bool = False) -> None:
+    """Keep Waydroid/Android system locale synchronized with Sailfish OS's active language."""
+    global _LAST_SYNCED_LOCALE, _LAST_LOCALE_MTIME
+    tag, mtime = _read_sailfish_locale_bcp47()
+    if not force and tag == _LAST_SYNCED_LOCALE and mtime == _LAST_LOCALE_MTIME:
+        return
+    if not _lxc_is_running():
+        return
+
+    lang = tag.split("-", 1)[0]
+    country = tag.split("-", 1)[1] if "-" in tag else ""
+    locales_list = f"{tag},en-US" if tag.lower() != "en-us" else "en-US"
+
+    script = (
+        f'cur="$(/system/bin/getprop persist.sys.locale 2>/dev/null | /system/bin/tr -d "\\r\\n")"; '
+        f'cur_s="$(/system/bin/settings get system system_locales 2>/dev/null | /system/bin/tr -d "\\r\\n")"; '
+        f'if [ "$cur" != "{tag}" ] || [ "$cur_s" != "{locales_list}" ]; then '
+        f'  /system/bin/setprop persist.sys.locale "{tag}"; '
+        f'  /system/bin/setprop persist.sys.language "{lang}"; '
+        + (f'  /system/bin/setprop persist.sys.country "{country}"; ' if country else "")
+        + f'  /system/bin/settings put system system_locales "{locales_list}"; '
+        f'  echo synced:$cur->$tag; '
+        f'fi'
+    )
+    try:
+        res = subprocess.run(
+            [
+                "lxc-attach",
+                "-P",
+                "/var/lib/waydroid/lxc",
+                "-n",
+                "waydroid",
+                "--",
+                "/system/bin/sh",
+                "-c",
+                script,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=6,
+            check=False,
+        )
+        if res.returncode == 0:
+            _LAST_SYNCED_LOCALE = tag
+            _LAST_LOCALE_MTIME = mtime
+            out = (res.stdout or "").strip()
+            if out.startswith("synced:"):
+                print(f"[fp5-appsupport-powerd] Synced Android/Waydroid locale to Sailfish OS ({tag}).", flush=True)
+    except Exception:
+        pass
+
+    # Also persist in waydroid.cfg so future boots start in the exact Sailfish OS language
+    try:
+        if WAYDROID_CFG_PATH.is_file():
+            txt = WAYDROID_CFG_PATH.read_text(encoding="utf-8", errors="ignore")
+            if re.search(r"^persist\.sys\.locale\s*=", txt, re.M):
+                new_txt = re.sub(r"^persist\.sys\.locale\s*=.*$", f"persist.sys.locale = {tag}", txt, flags=re.M)
+            elif "[properties]" in txt:
+                new_txt = txt.replace("[properties]\n", f"[properties]\npersist.sys.locale = {tag}\n", 1)
+            else:
+                new_txt = txt + f"\n[properties]\npersist.sys.locale = {tag}\n"
+            if new_txt != txt:
+                tmp = WAYDROID_CFG_PATH.with_suffix(".cfg.tmp")
+                tmp.write_text(new_txt, encoding="utf-8")
+                tmp.replace(WAYDROID_CFG_PATH)
+    except OSError:
         pass
 
 
@@ -526,7 +690,34 @@ class PowerGovernor:
         self._sensor_timer: Optional[threading.Timer] = None
         self._proximity_blanked = False
         self.prox_event = threading.Event()
+        self._dt2w_enabled = True
+        self.dt2w_event = threading.Event()
+        self._dt2w_wake_r, self._dt2w_wake_w = os.pipe()
         self._mce = _MceController()
+
+    @property
+    def dt2w_enabled(self) -> bool:
+        with self._lock:
+            return self._dt2w_enabled
+
+    def set_dt2w_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            self._dt2w_enabled = bool(enabled)
+        self._notify_dt2w_watcher()
+
+    def _notify_dt2w_watcher(self) -> None:
+        self.dt2w_event.set()
+        try:
+            os.write(self._dt2w_wake_w, b"w")
+        except OSError:
+            pass
+
+    def wake_from_doubletap(self, key_code: int) -> None:
+        with self._lock:
+            if self._state != "off" or self._proximity_blanked or not self._dt2w_enabled:
+                return
+        print(f"[fp5-appsupport-powerd] Goodix hardware double-tap (EV_KEY={key_code}) -> waking Sailfish display.", flush=True)
+        self._mce.set_display(True)
 
     @property
     def state(self) -> str:
@@ -738,6 +929,7 @@ class PowerGovernor:
             threading.Thread(target=self._run_deviceidle, args=("unforce",), daemon=True).start()
         if display_state == "on" and (force or prev != "on"):
             threading.Thread(target=_ensure_android_music_unity_gain, daemon=True).start()
+        self._notify_dt2w_watcher()
 
     def ensure_cgroup_consistent(self) -> None:
         """Re-apply profile if Waydroid container restarted and reset background cpusets to 0-7."""
@@ -769,6 +961,7 @@ class PowerGovernor:
             self._set_android_sensors_restricted(False)
         if was_doze:
             self._run_deviceidle("unforce")
+        self._notify_dt2w_watcher()
 
 
 def _consistency_loop(gov: PowerGovernor, batt_logger: BatteryHistoryLogger) -> None:
@@ -785,6 +978,7 @@ def _consistency_loop(gov: PowerGovernor, batt_logger: BatteryHistoryLogger) -> 
         gov.ensure_cgroup_consistent()
         if tick % 4 == 0 and gov.state == "on":
             _ensure_android_music_unity_gain()
+            _sync_android_locale_with_sailfish(force=False)
 
 
 def _android_proximity_loop(gov: PowerGovernor) -> None:
@@ -801,6 +995,7 @@ def _android_proximity_loop(gov: PowerGovernor) -> None:
 
         _ensure_voip_doze_whitelist()
         _ensure_android_music_unity_gain()
+        _sync_android_locale_with_sailfish(force=True)
         proc = subprocess.Popen(
             [
                 "lxc-attach",
@@ -884,6 +1079,95 @@ def _proximity_safety_loop(gov: PowerGovernor) -> None:
                 last_renew = now
 
 
+def _goodix_dt2w_wake_loop(gov: PowerGovernor) -> None:
+    """Zero-overhead screen-off listener for Fairphone 5 Goodix hardware DT2W events.
+
+    - While display is ON (or DT2W disabled): /dev/input/eventX is closed (0 syscalls, 0% CPU).
+    - While display is OFF and DT2W enabled: blocks in select() on goodix_ts evdev until
+      the Goodix GT9897S hardware gesture engine emits EV_KEY (KEY_POWER/KEY_WAKEUP/KEY_GOTO),
+      then immediately wakes Sailfish OS via MCE req_display_state_on.
+    """
+    EV_KEY = 1
+    WAKE_CODES = (116, 143, 354)  # KEY_POWER, KEY_WAKEUP, KEY_GOTO
+    EV_FMT = "llHHi"
+    EV_SIZE = struct.calcsize(EV_FMT)
+
+    while not STOP:
+        gov.dt2w_event.clear()
+        # Drain wakeup pipe
+        while True:
+            r, _, _ = select.select([gov._dt2w_wake_r], [], [], 0.0)
+            if not r:
+                break
+            try:
+                os.read(gov._dt2w_wake_r, 256)
+            except OSError:
+                break
+
+        if gov.state != "off" or not gov.dt2w_enabled or gov.proximity_blanked:
+            gov.dt2w_event.wait()
+            continue
+
+        ev_dev = _find_goodix_event_dev()
+        if not ev_dev:
+            STOP_EVENT.wait(10.0)
+            continue
+
+        # Brief settle after display blanking so last finger-lift isn't read
+        if STOP_EVENT.wait(0.25):
+            return
+        if gov.state != "off" or not gov.dt2w_enabled or gov.proximity_blanked:
+            continue
+
+        fd = -1
+        try:
+            fd = os.open(ev_dev, os.O_RDONLY | os.O_NONBLOCK)
+            # Flush any queued pre-suspend events
+            while True:
+                try:
+                    if not os.read(fd, 4096):
+                        break
+                except BlockingIOError:
+                    break
+                except OSError:
+                    break
+
+            while not STOP and gov.state == "off" and gov.dt2w_enabled and not gov.proximity_blanked:
+                rlist, _, _ = select.select([fd, gov._dt2w_wake_r], [], [])
+                if gov._dt2w_wake_r in rlist:
+                    break
+                if fd in rlist:
+                    try:
+                        data = os.read(fd, EV_SIZE * 32)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        break
+                    if not data:
+                        break
+                    woke = False
+                    for off in range(0, len(data) - (len(data) % EV_SIZE), EV_SIZE):
+                        _sec, _usec, etype, ecode, eval_ = struct.unpack_from(EV_FMT, data, off)
+                        if etype == EV_KEY and eval_ == 1:
+                            if ecode in WAKE_CODES:
+                                gov.wake_from_doubletap(ecode)
+                                woke = True
+                                break
+                            print(f"[fp5-appsupport-powerd] Goodix screen-off EV_KEY code={ecode}", flush=True)
+                    if woke:
+                        # Debounce while MCE transitions display to ON
+                        STOP_EVENT.wait(1.2)
+                        break
+        except OSError:
+            STOP_EVENT.wait(2.0)
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
 def main() -> int:
     signal.signal(signal.SIGINT, _on_sig)
     signal.signal(signal.SIGTERM, _on_sig)
@@ -892,7 +1176,13 @@ def main() -> int:
     batt_logger = BatteryHistoryLogger()
     batt_logger.record(force=True)
     initial = get_initial_display_status()
-    print(f"[fp5-appsupport-powerd] Started (initial MCE display={initial}).", flush=True)
+    dt2w_desired = _get_mce_doubletap_enabled()
+    gov.set_dt2w_enabled(dt2w_desired)
+    dt2w_applied: Optional[bool] = None
+    if initial == "on":
+        if _apply_goodix_dt2w_safe(dt2w_desired, initial):
+            dt2w_applied = dt2w_desired
+    print(f"[fp5-appsupport-powerd] Started (initial MCE display={initial}, dt2w={dt2w_desired}).", flush=True)
     gov.apply(initial, force=True)
 
     watcher = threading.Thread(target=_consistency_loop, args=(gov, batt_logger), daemon=True)
@@ -901,6 +1191,8 @@ def main() -> int:
     prox_watcher.start()
     prox_safety = threading.Thread(target=_proximity_safety_loop, args=(gov,), daemon=True)
     prox_safety.start()
+    dt2w_watcher = threading.Thread(target=_goodix_dt2w_wake_loop, args=(gov,), daemon=True)
+    dt2w_watcher.start()
 
     while not STOP:
         proc = subprocess.Popen(
@@ -926,8 +1218,20 @@ def main() -> int:
                 if "display_status_ind" in line:
                     m = re.search(r"'?(on|dimmed|off)'?", line.split("display_status_ind", 1)[1])
                     if m:
-                        gov.apply(m.group(1))
+                        st = m.group(1)
+                        gov.apply(st)
+                        if st == "on" and dt2w_applied != dt2w_desired:
+                            if _apply_goodix_dt2w_safe(dt2w_desired, st):
+                                dt2w_applied = dt2w_desired
                         batt_logger.record(min_interval=600)
+                elif "config_change_ind" in line and "/system/osso/dsm/doubletap/mode" in line:
+                    m_dt = re.search(r"<\s*(?:int32\s+)?(\d+)\s*>", line)
+                    if m_dt:
+                        dt2w_desired = int(m_dt.group(1)) != 0
+                        gov.set_dt2w_enabled(dt2w_desired)
+                        if gov.state == "on":
+                            if _apply_goodix_dt2w_safe(dt2w_desired, gov.state):
+                                dt2w_applied = dt2w_desired
                 elif "battery_level_ind" in line or "charger_state_ind" in line or "battery_status_ind" in line:
                     batt_logger.record(force=False, min_interval=30)
         finally:

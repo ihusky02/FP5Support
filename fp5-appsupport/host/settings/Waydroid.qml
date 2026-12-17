@@ -10,8 +10,250 @@ Page {
     property bool serviceRunning
     property bool waydroidAutostart
     property bool ready: false
-    property string serviceStatus: serviceRunning ? "active" : "inactive"
+    property string uiLang: Qt.locale().name.slice(0, 2).toLowerCase()
+    property string serviceStatus: serviceRunning ? tr("statusActive") : tr("statusInactive")
     property string serviceName: "waydroid-session.service"
+
+    readonly property var i18n: ({
+        "header": {
+            "pl": "Ustawienia Waydroid",
+            "de": "Waydroid-Einstellungen",
+            "fr": "Paramètres Waydroid",
+            "es": "Ajustes de Waydroid",
+            "it": "Impostazioni Waydroid",
+            "cs": "Nastavení Waydroid",
+            "fi": "Waydroid-asetukset",
+            "sv": "Waydroid-inställningar",
+            "nl": "Waydroid-instellingen",
+            "en": "Waydroid settings"
+        },
+        "autostartTitle": {
+            "pl": "Uruchamiaj sesję Waydroid przy starcie",
+            "de": "Waydroid-Sitzung beim Start ausführen",
+            "fr": "Démarrer Waydroid au démarrage",
+            "es": "Iniciar sesión de Waydroid al arrancar",
+            "it": "Avvia sessione Waydroid all'avvio",
+            "cs": "Spustit Waydroid při startu systému",
+            "fi": "Käynnistä Waydroid-istunto käynnistyksessä",
+            "sv": "Starta Waydroid-session vid uppstart",
+            "nl": "Waydroid-sessie starten bij opstarten",
+            "en": "Start Waydroid session on bootup"
+        },
+        "autostartDesc": {
+            "pl": "Gdy ta opcja jest wyłączona, aplikacje Androida nie będą dostępne",
+            "de": "Wenn deaktiviert, sind Android-Anwendungen nicht verfügbar",
+            "fr": "Si désactivé, vous n'aurez pas accès aux applications Android",
+            "es": "Si está desactivado, no tendrás acceso a aplicaciones Android",
+            "it": "Se disattivato, le applicazioni Android non saranno disponibili",
+            "cs": "Pokud je vypnuto, nebudete mít přístup k aplikacím Android",
+            "fi": "Jos pois käytöstä, Android-sovellukset eivät ole käytettävissä",
+            "sv": "När detta är av har du inte tillgång till Android-appar",
+            "nl": "Wanneer uitgeschakeld zijn Android-apps niet beschikbaar",
+            "en": "When this is off, you won't have access to Android applications"
+        },
+        "daemonHint": {
+            "pl": "Uruchamianie lub zatrzymywanie usługi sesji Waydroid.",
+            "de": "Waydroid-Sitzungsdienst starten oder stoppen.",
+            "fr": "Démarrer ou arrêter le service de session Waydroid.",
+            "es": "Iniciar o detener el servicio de sesión de Waydroid.",
+            "it": "Avvia o arresta il servizio di sessione Waydroid.",
+            "cs": "Spustit nebo zastavit službu relace Waydroid.",
+            "fi": "Käynnistä tai pysäytä Waydroid-istuntopalvelu.",
+            "sv": "Starta eller stoppa Waydroid-sessionstjänsten.",
+            "nl": "Start of stop de Waydroid-sessiedienst.",
+            "en": "Start or stop the Waydroid session daemon."
+        },
+        "statusPrefix": {
+            "pl": "Aktualny stan sesji Waydroid",
+            "de": "Aktueller Status der Waydroid-Sitzung",
+            "fr": "État actuel de la session Waydroid",
+            "es": "Estado actual de la sesión de Waydroid",
+            "it": "Stato attuale della sessione Waydroid",
+            "cs": "Aktuální stav relace Waydroid",
+            "fi": "Waydroid-istunnon tila",
+            "sv": "Aktuell status för Waydroid-session",
+            "nl": "Huidige status van Waydroid-sessie",
+            "en": "Waydroid session current status"
+        },
+        "statusActive": {
+            "pl": "aktywna", "de": "aktiv", "fr": "active", "es": "activa",
+            "it": "attiva", "cs": "aktivní", "fi": "käynnissä", "sv": "aktiv", "nl": "actief", "en": "active"
+        },
+        "statusInactive": {
+            "pl": "nieaktywna", "de": "inaktiv", "fr": "inactive", "es": "inactiva",
+            "it": "inattiva", "cs": "neaktivní", "fi": "pysäytetty", "sv": "inaktiv", "nl": "inactief", "en": "inactive"
+        },
+        "startBtn": {
+            "pl": "Uruchom usługę", "de": "Dienst starten", "fr": "Démarrer", "es": "Iniciar servicio",
+            "it": "Avvia servizio", "cs": "Spustit službu", "fi": "Käynnistä palvelu", "sv": "Starta tjänst", "nl": "Dienst starten", "en": "Start daemon"
+        },
+        "stopBtn": {
+            "pl": "Zatrzymaj usługę", "de": "Dienst stoppen", "fr": "Arrêter", "es": "Detener servicio",
+            "it": "Arresta servizio", "cs": "Zastavit službu", "fi": "Pysäytä palvelu", "sv": "Stoppa tjänst", "nl": "Dienst stoppen", "en": "Stop daemon"
+        },
+        "btSection": {
+            "pl": "Bluetooth i multimedia (FP5-AppSupport)", "de": "Bluetooth & Medien (FP5-AppSupport)",
+            "fr": "Bluetooth et médias (FP5-AppSupport)", "es": "Bluetooth y multimedia (FP5-AppSupport)",
+            "it": "Bluetooth e media (FP5-AppSupport)", "cs": "Bluetooth a média (FP5-AppSupport)",
+            "fi": "Bluetooth ja media (FP5-AppSupport)", "sv": "Bluetooth och media (FP5-AppSupport)",
+            "nl": "Bluetooth en media (FP5-AppSupport)", "en": "Bluetooth & Media (FP5-AppSupport)"
+        },
+        "btModeLabel": {
+            "pl": "Tryb Bluetooth", "de": "Bluetooth-Modus", "fr": "Mode Bluetooth", "es": "Modo Bluetooth",
+            "it": "Modalità Bluetooth", "cs": "Režim Bluetooth", "fi": "Bluetooth-tila", "sv": "Bluetooth-läge", "nl": "Bluetooth-modus", "en": "Bluetooth mode"
+        },
+        "btModeShared": {
+            "pl": "Sailfish OS (Współdzielony)", "de": "Sailfish OS (Geteilt)", "fr": "Sailfish OS (Partagé)",
+            "es": "Sailfish OS (Compartido)", "it": "Sailfish OS (Condiviso)", "cs": "Sailfish OS (Sdílený)",
+            "fi": "Sailfish OS (Jaettu)", "sv": "Sailfish OS (Delat)", "nl": "Sailfish OS (Gedeeld)", "en": "Sailfish OS (Shared)"
+        },
+        "btModeAndroid": { "en": "Android (Bluetooth 5.2 / BLE)" },
+        "btDescAndroid": {
+            "pl": "Wyłączny dostęp sprzętowy Bluetooth 5.2 / BLE dla aplikacji Androida (Zepp, zegarki). BlueZ w Sailfish OS jest wstrzymany.",
+            "de": "Exklusiver Hardware-Bluetooth 5.2 / BLE-Zugriff für Android-Apps (Zepp, Smartwatches). Sailfish OS BlueZ ist pausiert.",
+            "fr": "Bluetooth 5.2 / BLE matériel exclusif pour les applications Android (Zepp, montres). BlueZ de Sailfish OS est mis en pause.",
+            "es": "Bluetooth 5.2 / BLE exclusivo por hardware para apps Android (Zepp, relojes). BlueZ de Sailfish OS queda en pausa.",
+            "it": "Bluetooth 5.2 / BLE hardware esclusivo per app Android (Zepp, smartwatch). BlueZ di Sailfish OS è in pausa.",
+            "cs": "Výhradní hardwarový Bluetooth 5.2 / BLE pro aplikace Android (Zepp, hodinky). Sailfish OS BlueZ je pozastaven.",
+            "fi": "Yksinoikeudellinen Bluetooth 5.2 / BLE Android-sovelluksille (Zepp, älykellot). Sailfish OS BlueZ on tauolla.",
+            "sv": "Exklusiv hårdvaru-Bluetooth 5.2 / BLE för Android-appar (Zepp, klockor). Sailfish OS BlueZ är pausad.",
+            "nl": "Exclusieve hardware Bluetooth 5.2 / BLE voor Android-apps (Zepp, horloges). Sailfish OS BlueZ is gepauzeerd.",
+            "en": "Exclusive hardware Bluetooth 5.2 / BLE for Android apps (Zepp, smartwatches). Sailfish OS BlueZ is paused."
+        },
+        "btDescShared": {
+            "pl": "Sailfish OS zarządza Bluetooth (słuchawki, Buds3 Pro, Amazfish oraz sterowanie mediami Androida przez AVRCP).",
+            "de": "Sailfish OS verwaltet Bluetooth (Kopfhörer, Buds3 Pro, Amazfish, Android-Mediensteuerung via AVRCP).",
+            "fr": "Sailfish OS gère le Bluetooth (écouteurs, Buds3 Pro, Amazfish, contrôles multimédias Android AVRCP).",
+            "es": "Sailfish OS gestiona Bluetooth (auriculares, Buds3 Pro, Amazfish y control multimedia AVRCP de Android).",
+            "it": "Sailfish OS gestisce il Bluetooth (cuffie, Buds3 Pro, Amazfish e controlli media Android AVRCP).",
+            "cs": "Sailfish OS spravuje Bluetooth (sluchátka, Buds3 Pro, Amazfish, ovládání médií Android AVRCP).",
+            "fi": "Sailfish OS hallitsee Bluetoothia (kuulokkeet, Buds3 Pro, Amazfish, Android-median AVRCP-ohjaus).",
+            "sv": "Sailfish OS hanterar Bluetooth (hörlurar, Buds3 Pro, Amazfish, Android-mediakontroll AVRCP).",
+            "nl": "Sailfish OS beheert Bluetooth (koptelefoons, Buds3 Pro, Amazfish, Android-mediabediening AVRCP).",
+            "en": "Sailfish OS owns Bluetooth (headphones, Buds3 Pro, Amazfish, Android media AVRCP)."
+        },
+        "btConnecting": {
+            "pl": "Łączenie z usługą Bluetooth FP5...", "de": "Verbinde mit FP5 Bluetooth-Brücke...",
+            "fr": "Connexion au pont Bluetooth FP5...", "es": "Conectando con el puente Bluetooth FP5...",
+            "it": "Connessione al bridge Bluetooth FP5...", "cs": "Připojování k můstku Bluetooth FP5...",
+            "fi": "Yhdistetään FP5 Bluetooth-siltaan...", "sv": "Ansluter till FP5 Bluetooth-brygga...",
+            "nl": "Verbinden met FP5 Bluetooth-brug...", "en": "Connecting to FP5 Bluetooth bridge..."
+        },
+        "btNotRunning": {
+            "pl": "Usługa Bluetooth FP5 (fp5-appsupport-btd) nie jest uruchomiona.",
+            "de": "FP5 Bluetooth-Brücke (fp5-appsupport-btd) läuft nicht.",
+            "fr": "Le pont Bluetooth FP5 (fp5-appsupport-btd) n'est pas actif.",
+            "es": "El puente Bluetooth FP5 (fp5-appsupport-btd) no está en ejecución.",
+            "it": "Il bridge Bluetooth FP5 (fp5-appsupport-btd) non è attivo.",
+            "cs": "Můstek Bluetooth FP5 (fp5-appsupport-btd) neběží.",
+            "fi": "FP5 Bluetooth-silta (fp5-appsupport-btd) ei ole käynnissä.",
+            "sv": "FP5 Bluetooth-brygga (fp5-appsupport-btd) körs inte.",
+            "nl": "FP5 Bluetooth-brug (fp5-appsupport-btd) draait niet.",
+            "en": "FP5 Bluetooth bridge (fp5-appsupport-btd) is not running."
+        },
+        "btSwitching": {
+            "pl": "Przełączanie modułu radiowego Bluetooth...", "de": "Wechsle Bluetooth-Funksteuerung...",
+            "fr": "Basculement de la radio Bluetooth...", "es": "Cambiando el control de la radio Bluetooth...",
+            "it": "Cambio proprietà radio Bluetooth...", "cs": "Přepínání řízení rádia Bluetooth...",
+            "fi": "Vaihdetaan Bluetooth-radion omistajuutta...", "sv": "Växlar Bluetooth-radions ägarskap...",
+            "nl": "Bluetooth-radio omschakelen...", "en": "Switching Bluetooth radio ownership..."
+        },
+        "btActivePrefix": {
+            "pl": "Aktywny: ", "de": "Aktiv: ", "fr": "Actif : ", "es": "Activo: ",
+            "it": "Attivo: ", "cs": "Aktivní: ", "fi": "Aktiivinen: ", "sv": "Aktiv: ", "nl": "Actief: ", "en": "Active: "
+        },
+        "btAndroidShort": {
+            "pl": "Android (wyłączny HCI)", "de": "Android (exklusives HCI)", "fr": "Android (HCI exclusif)",
+            "es": "Android (HCI exclusivo)", "it": "Android (HCI esclusivo)", "cs": "Android (výhradní HCI)",
+            "fi": "Android (yksinoikeus-HCI)", "sv": "Android (exklusiv HCI)", "nl": "Android (exclusieve HCI)", "en": "Android (Exclusive HCI)"
+        },
+        "btRadioOn": {
+            "pl": "Radio WŁ.", "de": "Funk EIN", "fr": "Radio ON", "es": "Radio ENC.",
+            "it": "Radio ON", "cs": "Rádio ZAP", "fi": "Radio PÄÄLLÄ", "sv": "Radio PÅ", "nl": "Radio AAN", "en": "Radio ON"
+        },
+        "btRadioOff": {
+            "pl": "Radio WYŁ.", "de": "Funk AUS", "fr": "Radio OFF", "es": "Radio APAG.",
+            "it": "Radio OFF", "cs": "Rádio VYP", "fi": "Radio POIS", "sv": "Radio AV", "nl": "Radio UIT", "en": "Radio OFF"
+        },
+        "mediaTitle": {
+            "pl": "Steruj multimediami Android ze słuchawek", "de": "Android-Medien über Kopfhörer steuern",
+            "fr": "Contrôler les médias Android au casque", "es": "Controlar multimedia Android con auriculares",
+            "it": "Controlla media Android dalle cuffie", "cs": "Ovládat média Android ze sluchátek",
+            "fi": "Ohjaa Android-mediaa kuulokkeilla", "sv": "Styr Android-media från hörlurar",
+            "nl": "Android-media bedienen via koptelefoon", "en": "Control Android media from headphones"
+        },
+        "mediaDesc": {
+            "pl": "Przekierowuj przyciski słuchawek (AVRCP) oraz sterowanie na ekranie blokady Sailfish do YouTube Music, Spotify i innych aplikacji Androida",
+            "de": "Leitet Kopfhörertasten (AVRCP) und Sailfish-Sperrbildschirmsteuerung an YouTube Music, Spotify und andere Android-Apps weiter",
+            "fr": "Redirige les boutons du casque (AVRCP) et l'écran de verrouillage Sailfish vers YouTube Music, Spotify et les apps Android",
+            "es": "Envía los botones de auriculares (AVRCP) y los controles de pantalla de bloqueo Sailfish a YouTube Music, Spotify y apps Android",
+            "it": "Inoltra i pulsanti delle cuffie (AVRCP) e i controlli della schermata di blocco Sailfish a YouTube Music, Spotify e app Android",
+            "cs": "Směruje tlačítka sluchátek (AVRCP) a ovládání na zamykací obrazovce Sailfish do YouTube Music, Spotify a aplikací Android",
+            "fi": "Ohjaa kuulokepainikkeet (AVRCP) ja Sailfishin lukitusnäytön säätimet YouTube Musiciin, Spotifyyn ja Android-sovelluksiin",
+            "sv": "Skickar hörlursknappar (AVRCP) och Sailfish låsskärmskontroller till YouTube Music, Spotify och Android-appar",
+            "nl": "Stuurt koptelefoonknoppen (AVRCP) en Sailfish-vergrendelschermbediening door naar YouTube Music, Spotify en Android-apps",
+            "en": "Route Bluetooth headphone buttons (AVRCP) & Sailfish lockscreen controls to YouTube Music, Spotify, and Android apps"
+        },
+        "appsSection": {
+            "pl": "Aplikacje", "de": "Anwendungen", "fr": "Applications", "es": "Aplicaciones",
+            "it": "Applicazioni", "cs": "Aplikace", "fi": "Sovellukset", "sv": "Appar", "nl": "Apps", "en": "Apps"
+        },
+        "appsDesc": {
+            "pl": "Powiadomienia aplikacji zainstalowanych przez użytkownika (kółko podświetlone = włączone, szare = wyłączone).",
+            "de": "Benachrichtigungen für benutzerinstallierte Apps (leuchtender Kreis = aktiviert, grau = deaktiviert).",
+            "fr": "Notifications des applications installées par l'utilisateur (cercle lumineux = activé, gris = désactivé).",
+            "es": "Notificaciones de aplicaciones instaladas por el usuario (círculo iluminado = activado, gris = desactivado).",
+            "it": "Notifiche delle app installate dall'utente (cerchio illuminato = attive, grigio = disattivate).",
+            "cs": "Oznámení uživatelem nainstalovaných aplikací (svítící kroužek = zapnuto, šedý = vypnuto).",
+            "fi": "Käyttäjän asentamien sovellusten ilmoitukset (korostettu ympyrä = käytössä, harmaa = pois käytöstä).",
+            "sv": "Aviseringar från användarinstallerade appar (upplyst cirkel = på, grå = av).",
+            "nl": "Meldingen van door gebruiker geïnstalleerde apps (verlichte cirkel = aan, grijs = uit).",
+            "en": "Notifications for user-installed Android apps (glowing circle = enabled, grey = disabled)."
+        },
+        "appsLoading": {
+            "pl": "Wczytywanie listy aplikacji...", "de": "App-Liste wird geladen...", "fr": "Chargement des applications...",
+            "es": "Cargando lista de aplicaciones...", "it": "Caricamento elenco app...", "cs": "Načítání seznamu aplikací...",
+            "fi": "Ladataan sovellusluetteloa...", "sv": "Läser in applista...", "nl": "Apps laden...", "en": "Loading app list..."
+        },
+        "appsEmpty": {
+            "pl": "Brak zainstalowanych aplikacji użytkownika (uruchom Waydroid, aby odświeżyć).",
+            "de": "Keine benutzerinstallierten Apps gefunden (Waydroid starten zum Aktualisieren).",
+            "fr": "Aucune application utilisateur installée (démarrez Waydroid pour actualiser).",
+            "es": "No hay aplicaciones de usuario instaladas (inicia Waydroid para actualizar).",
+            "it": "Nessuna app utente installata (avvia Waydroid per aggiornare).",
+            "cs": "Žádné uživatelské aplikace (spusťte Waydroid pro obnovení).",
+            "fi": "Ei käyttäjän asentamia sovelluksia (käynnistä Waydroid päivittääksesi).",
+            "sv": "Inga användarinstallerade appar hittades (starta Waydroid för att uppdatera).",
+            "nl": "Geen door gebruiker geïnstalleerde apps (start Waydroid om te vernieuwen).",
+            "en": "No user-installed Android apps found (start Waydroid to refresh)."
+        },
+        "notifNotRunning": {
+            "pl": "Usługa powiadomień (fp5-appsupport-notifd) nie odpowiada.",
+            "de": "Benachrichtigungsdienst (fp5-appsupport-notifd) antwortet nicht.",
+            "fr": "Le service de notifications (fp5-appsupport-notifd) ne répond pas.",
+            "es": "El servicio de notificaciones (fp5-appsupport-notifd) no responde.",
+            "it": "Il servizio notifiche (fp5-appsupport-notifd) non risponde.",
+            "cs": "Služba oznámení (fp5-appsupport-notifd) neodpovídá.",
+            "fi": "Ilmoituspalvelu (fp5-appsupport-notifd) ei vastaa.",
+            "sv": "Aviseringstjänsten (fp5-appsupport-notifd) svarar inte.",
+            "nl": "Meldingsdienst (fp5-appsupport-notifd) reageert niet.",
+            "en": "Notification service (fp5-appsupport-notifd) is not responding."
+        },
+        "enabled": {
+            "pl": "Włączone", "de": "Ein", "fr": "Activé", "es": "Activado", "it": "Attivo",
+            "cs": "Zapnuto", "fi": "Päällä", "sv": "På", "nl": "Aan", "en": "Enabled"
+        },
+        "disabled": {
+            "pl": "Wyłączone", "de": "Aus", "fr": "Désactivé", "es": "Desactivado", "it": "Disattivo",
+            "cs": "Vypnuto", "fi": "Pois", "sv": "Av", "nl": "Uit", "en": "Disabled"
+        }
+    })
+
+    function tr(key) {
+        var e = i18n[key]
+        if (!e) return key
+        return e[uiLang] || e["en"]
+    }
 
     property bool btBridgeReady: false
     property bool btBridgeAvailable: false
@@ -208,11 +450,10 @@ Page {
 
     Timer {
         id: runningUpdateTimer
-        interval: 2000
+        interval: 6000
         running: root.status === PageStatus.Active
         repeat: true
         onTriggered: {
-            manager.updatePath()
             waydroidSessionService.updateProperties()
             if (root.btBridgeReady && !root.btSwitching) {
                 fp5Py.call("fp5_bt_settings.get_status", [], function(st) {
@@ -235,13 +476,13 @@ Page {
 
             PageHeader {
                 id: header
-                title: qsTr("Waydroid settings")
+                title: root.tr("header")
             }
 
             TextSwitch {
                 id: autostart
-                text: qsTr("Start Waydroid session on bootup")
-                description: qsTr("When this is off, you won't have access to android applications")
+                text: root.tr("autostartTitle")
+                description: root.tr("autostartDesc")
                 enabled: root.ready
                 automaticCheck: false
                 checked: root.waydroidAutostart
@@ -253,7 +494,7 @@ Page {
             Label {
                 x: Theme.horizontalPageMargin
                 width: parent.width - 2 * Theme.horizontalPageMargin
-                text: qsTr("Start/stop Waydroid session daemon.")
+                text: root.tr("daemonHint")
                 wrapMode: Text.Wrap
                 font.pixelSize: Theme.fontSizeExtraSmall
                 color: Theme.secondaryHighlightColor
@@ -263,7 +504,7 @@ Page {
                 id: waydroidSystemdStatus
                 x: Theme.horizontalPageMargin
                 width: parent.width - 2 * Theme.horizontalPageMargin
-                text: qsTr("Waydroid session current status") + " - " + root.serviceStatus
+                text: root.tr("statusPrefix") + " — " + root.serviceStatus
                 wrapMode: Text.Wrap
                 font.pixelSize: Theme.fontSizeExtraSmall
                 color: Theme.secondaryHighlightColor
@@ -280,14 +521,14 @@ Page {
 
                 Button {
                     enabled: root.ready && (!root.serviceRunning)
-                    text: qsTr("Start daemon")
+                    text: root.tr("startBtn")
                     width: (content.width - 2 * Theme.horizontalPageMargin - parent.spacing) / 2
                     onClicked: manager.startWaydroidUnit()
                 }
 
                 Button {
                     enabled: root.ready && (root.serviceRunning)
-                    text: qsTr("Stop daemon")
+                    text: root.tr("stopBtn")
                     width: (content.width - 2 * Theme.horizontalPageMargin - parent.spacing) / 2
                     onClicked: manager.stopWaydroidUnit()
                 }
@@ -295,20 +536,20 @@ Page {
 
             // --- FP5-AppSupport Bluetooth & Media Bridge Controls ---
             SectionHeader {
-                text: "Bluetooth & Media (FP5-AppSupport)"
+                text: root.tr("btSection")
             }
 
             ComboBox {
                 id: btModeCombo
                 width: parent.width
-                label: "Bluetooth mode"
+                label: root.tr("btModeLabel")
                 enabled: root.btBridgeReady && root.btBridgeAvailable && !root.btSwitching
                 description: (root.btMode === "android")
-                             ? "Exclusive hardware Bluetooth 5.2 / BLE for Android apps (Zepp, smartwatches). Sailfish OS BlueZ is paused."
-                             : "Sailfish OS owns Bluetooth (headphones, Buds3 Pro, Amazfish, Android media AVRCP)."
+                             ? root.tr("btDescAndroid")
+                             : root.tr("btDescShared")
                 menu: ContextMenu {
                     MenuItem {
-                        text: "Sailfish OS (Shared)"
+                        text: root.tr("btModeShared")
                         onClicked: {
                             if (!root.btSyncing && root.btMode !== "shared") {
                                 root.btSwitching = true
@@ -317,7 +558,7 @@ Page {
                         }
                     }
                     MenuItem {
-                        text: "Android (Bluetooth 5.2 / BLE)"
+                        text: root.tr("btModeAndroid")
                         onClicked: {
                             if (!root.btSyncing && root.btMode !== "android") {
                                 root.btSwitching = true
@@ -346,13 +587,13 @@ Page {
                     font.pixelSize: Theme.fontSizeExtraSmall
                     color: root.btBridgeAvailable ? Theme.secondaryHighlightColor : Theme.errorColor
                     text: {
-                        if (!root.btBridgeReady) return "Connecting to FP5 Bluetooth bridge..."
-                        if (!root.btBridgeAvailable) return "FP5 Bluetooth bridge (fp5-appsupport-btd) is not running."
-                        if (root.btSwitching) return "Switching Bluetooth radio ownership..."
-                        var modeStr = (root.btMode === "android") ? "Android (Exclusive HCI)" : "Sailfish OS (Shared)"
-                        var pwrStr = root.btPowered ? "Radio ON" : "Radio OFF"
+                        if (!root.btBridgeReady) return root.tr("btConnecting")
+                        if (!root.btBridgeAvailable) return root.tr("btNotRunning")
+                        if (root.btSwitching) return root.tr("btSwitching")
+                        var modeStr = (root.btMode === "android") ? root.tr("btAndroidShort") : root.tr("btModeShared")
+                        var pwrStr = root.btPowered ? root.tr("btRadioOn") : root.tr("btRadioOff")
                         var macStr = root.btAdapterMac.length > 0 ? (" • " + root.btAdapterMac) : ""
-                        return "Active: " + modeStr + " • " + pwrStr + macStr
+                        return root.tr("btActivePrefix") + modeStr + " • " + pwrStr + macStr
                     }
                 }
             }
@@ -364,8 +605,8 @@ Page {
 
             TextSwitch {
                 id: mediaBridgeSwitch
-                text: "Control Android media from headphones"
-                description: "Route Bluetooth headphone buttons (AVRCP) & Sailfish lockscreen controls to YouTube Music, Spotify, and Android apps"
+                text: root.tr("mediaTitle")
+                description: root.tr("mediaDesc")
                 enabled: root.btBridgeReady
                 automaticCheck: false
                 checked: root.androidMediaControl
@@ -376,9 +617,9 @@ Page {
                 }
             }
 
-            // --- Per-App Android Notifications ("Aplikacje") ---
+            // --- Per-App Android Notifications ---
             SectionHeader {
-                text: "Aplikacje"
+                text: root.tr("appsSection")
             }
 
             Label {
@@ -387,7 +628,7 @@ Page {
                 wrapMode: Text.Wrap
                 font.pixelSize: Theme.fontSizeExtraSmall
                 color: Theme.secondaryHighlightColor
-                text: "Powiadomienia aplikacji zainstalowanych przez użytkownika (kółko podświetlone = włączone, szare = wyłączone)."
+                text: root.tr("appsDesc")
             }
 
             Item {
@@ -407,7 +648,7 @@ Page {
                 }
 
                 Label {
-                    text: "Wczytywanie listy aplikacji..."
+                    text: root.tr("appsLoading")
                     font.pixelSize: Theme.fontSizeSmall
                     color: Theme.secondaryColor
                     anchors.verticalCenter: parent.verticalCenter
@@ -422,8 +663,8 @@ Page {
                 font.pixelSize: Theme.fontSizeSmall
                 color: Theme.secondaryColor
                 text: root.appsAvailable
-                      ? "Brak zainstalowanych aplikacji użytkownika (uruchom Waydroid, aby odświeżyć)."
-                      : "Usługa powiadomień (fp5-appsupport-notifd) nie odpowiada."
+                      ? root.tr("appsEmpty")
+                      : root.tr("notifNotRunning")
             }
 
             Repeater {
@@ -519,7 +760,7 @@ Page {
 
                         Label {
                             id: statusLbl
-                            text: model.notifEnabled ? "Włączone" : "Wyłączone"
+                            text: model.notifEnabled ? root.tr("enabled") : root.tr("disabled")
                             font.pixelSize: Theme.fontSizeExtraSmall
                             color: model.notifEnabled ? Theme.highlightColor : Theme.rgba(Theme.secondaryColor, 0.45)
                             anchors.verticalCenter: parent.verticalCenter

@@ -25,6 +25,57 @@ ApplicationWindow {
     property bool actionBusy: false
     property int activeSeconds: 0
     property bool quitting: false
+    property string uiLang: Qt.locale().name.slice(0, 2).toLowerCase()
+
+    function trCall(key) {
+        var dict = {
+            "video": {
+                "pl": "Połączenie wideo", "de": "Videoanruf", "fr": "Appel vidéo",
+                "es": "Videollamada", "it": "Videochiamata", "cs": "Videohovor",
+                "fi": "Videopuhelu", "sv": "Videosamtal", "nl": "Videogesprek",
+                "en": "Video call"
+            },
+            "voice": {
+                "pl": "Połączenie głosowe", "de": "Sprachanruf", "fr": "Appel vocal",
+                "es": "Llamada de voz", "it": "Chiamata vocale", "cs": "Hlasový hovor",
+                "fi": "Äänipuhelu", "sv": "Röstsamtal", "nl": "Spraakoproep",
+                "en": "Voice call"
+            },
+            "active": {
+                "pl": "Trwa rozmowa", "de": "Anruf aktiv", "fr": "Appel en cours",
+                "es": "En llamada", "it": "Chiamata in corso", "cs": "Probíhá hovor",
+                "fi": "Puhelu käynnissä", "sv": "Samtal pågår", "nl": "In gesprek",
+                "en": "In call"
+            },
+            "incoming": {
+                "pl": "Połączenie przychodzące…", "de": "Eingehender Anruf…", "fr": "Appel entrant…",
+                "es": "Llamada entrante…", "it": "Chiamata in arrivo…", "cs": "Příchozí hovor…",
+                "fi": "Saapuva puhelu…", "sv": "Inkommande samtal…", "nl": "Inkomende oproep…",
+                "en": "Incoming call…"
+            },
+            "decline": {
+                "pl": "Odrzuć", "de": "Ablehnen", "fr": "Refuser",
+                "es": "Rechazar", "it": "Rifiuta", "cs": "Odmítnout",
+                "fi": "Hylkää", "sv": "Avvisa", "nl": "Weigeren",
+                "en": "Decline"
+            },
+            "answer": {
+                "pl": "Odbierz", "de": "Annehmen", "fr": "Répondre",
+                "es": "Responder", "it": "Rispondi", "cs": "Přijmout",
+                "fi": "Vastaa", "sv": "Svara", "nl": "Beantwoorden",
+                "en": "Answer"
+            },
+            "hangup": {
+                "pl": "Rozłącz", "de": "Auflegen", "fr": "Raccrocher",
+                "es": "Colgar", "it": "Chiudi", "cs": "Zavěsit",
+                "fi": "Lopeta", "sv": "Lägg på", "nl": "Ophangen",
+                "en": "Hang up"
+            }
+        }
+        var e = dict[key]
+        if (!e) return key
+        return e[uiLang] || e["en"]
+    }
 
     function quitCleanly() {
         if (quitting) return
@@ -199,9 +250,9 @@ ApplicationWindow {
                 Label {
                     anchors.horizontalCenter: parent.horizontalCenter
                     text: {
-                        var kind = appRoot.isVideo ? "Połączenie wideo" : "Połączenie głosowe"
+                        var kind = appRoot.isVideo ? appRoot.trCall("video") : appRoot.trCall("voice")
                         if (appRoot.callState === "active") {
-                            return appRoot.appName + " • Trwa rozmowa"
+                            return appRoot.appName + " • " + appRoot.trCall("active")
                         }
                         return appRoot.appName + " • " + kind
                     }
@@ -279,7 +330,7 @@ ApplicationWindow {
                     horizontalAlignment: Text.AlignHCenter
                     text: appRoot.callState === "active"
                           ? appRoot.formatDuration(appRoot.activeSeconds)
-                          : (appRoot.subtitleText.length > 0 ? appRoot.subtitleText : "Połączenie przychodzące…")
+                          : (appRoot.subtitleText.length > 0 ? appRoot.subtitleText : appRoot.trCall("incoming"))
                     font.pixelSize: Theme.fontSizeLarge
                     color: appRoot.callState === "active" ? "#25D366" : "#CCFFFFFF"
                     wrapMode: Text.Wrap
@@ -339,7 +390,7 @@ ApplicationWindow {
 
                         Label {
                             anchors.horizontalCenter: parent.horizontalCenter
-                            text: "Odrzuć"
+                            text: appRoot.trCall("decline")
                             font.pixelSize: Theme.fontSizeMedium
                             color: "#EEFFFFFF"
                         }
@@ -377,7 +428,7 @@ ApplicationWindow {
 
                         Label {
                             anchors.horizontalCenter: parent.horizontalCenter
-                            text: "Odbierz"
+                            text: appRoot.trCall("answer")
                             font.pixelSize: Theme.fontSizeMedium
                             color: "#EEFFFFFF"
                         }
@@ -417,7 +468,7 @@ ApplicationWindow {
 
                     Label {
                         anchors.horizontalCenter: parent.horizontalCenter
-                        text: "Rozłącz"
+                        text: appRoot.trCall("hangup")
                         font.pixelSize: Theme.fontSizeMedium
                         color: "#EEFFFFFF"
                     }
