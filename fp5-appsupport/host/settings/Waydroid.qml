@@ -21,6 +21,36 @@ Page {
     property bool btPowered: false
     property string btAdapterMac: ""
     property bool androidMediaControl: true
+    property bool appsLoading: false
+    property bool appsAvailable: true
+
+    ListModel {
+        id: androidAppsModel
+    }
+
+    function loadUserApps() {
+        if (!btBridgeReady) return
+        appsLoading = true
+        fp5Py.call("fp5_bt_settings.list_user_apps", [], function(res) {
+            appsLoading = false
+            androidAppsModel.clear()
+            if (!res || !res.ok) {
+                appsAvailable = false
+                return
+            }
+            appsAvailable = true
+            var list = res.apps || []
+            for (var i = 0; i < list.length; i++) {
+                var a = list[i]
+                androidAppsModel.append({
+                    "pkg": String(a.pkg || ""),
+                    "name": String(a.name || a.pkg || ""),
+                    "icon": String(a.icon || ""),
+                    "notifEnabled": !!a.enabled
+                })
+            }
+        })
+    }
 
     function applyBtStatus(st) {
         if (!st) return
@@ -49,6 +79,7 @@ Page {
                 call("fp5_bt_settings.get_status", [], function(st) {
                     root.applyBtStatus(st)
                 })
+                root.loadUserApps()
             })
         }
         onError: {
@@ -342,6 +373,158 @@ Page {
                     fp5Py.call("fp5_bt_settings.set_android_media_control", [!checked], function(st) {
                         root.applyBtStatus(st)
                     })
+                }
+            }
+
+            // --- Per-App Android Notifications ("Aplikacje") ---
+            SectionHeader {
+                text: "Aplikacje"
+            }
+
+            Label {
+                x: Theme.horizontalPageMargin
+                width: parent.width - 2 * Theme.horizontalPageMargin
+                wrapMode: Text.Wrap
+                font.pixelSize: Theme.fontSizeExtraSmall
+                color: Theme.secondaryHighlightColor
+                text: "Powiadomienia aplikacji zainstalowanych przez użytkownika (kółko podświetlone = włączone, szare = wyłączone)."
+            }
+
+            Item {
+                width: 1
+                height: Theme.paddingSmall
+            }
+
+            Row {
+                visible: root.appsLoading
+                x: Theme.horizontalPageMargin
+                spacing: Theme.paddingMedium
+
+                BusyIndicator {
+                    size: BusyIndicatorSize.Small
+                    running: root.appsLoading
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+
+                Label {
+                    text: "Wczytywanie listy aplikacji..."
+                    font.pixelSize: Theme.fontSizeSmall
+                    color: Theme.secondaryColor
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+            }
+
+            Label {
+                visible: !root.appsLoading && androidAppsModel.count === 0
+                x: Theme.horizontalPageMargin
+                width: parent.width - 2 * Theme.horizontalPageMargin
+                wrapMode: Text.Wrap
+                font.pixelSize: Theme.fontSizeSmall
+                color: Theme.secondaryColor
+                text: root.appsAvailable
+                      ? "Brak zainstalowanych aplikacji użytkownika (uruchom Waydroid, aby odświeżyć)."
+                      : "Usługa powiadomień (fp5-appsupport-notifd) nie odpowiada."
+            }
+
+            Repeater {
+                model: androidAppsModel
+
+                delegate: BackgroundItem {
+                    id: appRow
+                    width: content.width
+                    height: Theme.itemSizeMedium
+
+                    onClicked: {
+                        var idx = index
+                        var targetPkg = model.pkg
+                        var nextVal = !model.notifEnabled
+                        androidAppsModel.setProperty(idx, "notifEnabled", nextVal)
+                        fp5Py.call("fp5_bt_settings.set_app_notifications", [targetPkg, nextVal], function(res) {
+                            if (!res || !res.ok) {
+                                androidAppsModel.setProperty(idx, "notifEnabled", !nextVal)
+                            }
+                        })
+                    }
+
+                    Row {
+                        anchors {
+                            left: parent.left
+                            right: parent.right
+                            verticalCenter: parent.verticalCenter
+                            leftMargin: Theme.horizontalPageMargin
+                            rightMargin: Theme.horizontalPageMargin
+                        }
+                        spacing: Theme.paddingMedium
+
+                        // Left notification toggle circle: glowing highlight when enabled, dimmed grey when disabled
+                        Item {
+                            width: Theme.iconSizeSmall
+                            height: Theme.iconSizeSmall
+                            anchors.verticalCenter: parent.verticalCenter
+
+                            // Subtle outer glow when enabled
+                            Rectangle {
+                                anchors.centerIn: parent
+                                width: parent.width
+                                height: width
+                                radius: width / 2
+                                color: model.notifEnabled
+                                       ? Theme.rgba(Theme.highlightColor, 0.28)
+                                       : "#18808080"
+                                border.width: 2
+                                border.color: model.notifEnabled
+                                              ? Theme.highlightColor
+                                              : "#557A7A7A"
+
+                                Rectangle {
+                                    anchors.centerIn: parent
+                                    width: parent.width * 0.52
+                                    height: width
+                                    radius: width / 2
+                                    color: model.notifEnabled
+                                           ? Theme.highlightColor
+                                           : "#447A7A7A"
+                                    opacity: model.notifEnabled ? 1.0 : 0.45
+                                }
+                            }
+                        }
+
+                        // Optional Android app icon
+                        Image {
+                            visible: model.icon.length > 0
+                            width: Theme.iconSizeMedium * 0.72
+                            height: width
+                            source: model.icon.length > 0 ? ("file://" + model.icon) : ""
+                            sourceSize.width: width
+                            sourceSize.height: height
+                            smooth: true
+                            opacity: model.notifEnabled ? 1.0 : 0.45
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+
+                        Label {
+                            width: parent.width
+                                   - Theme.iconSizeSmall
+                                   - (model.icon.length > 0 ? (Theme.iconSizeMedium * 0.72 + Theme.paddingMedium) : 0)
+                                   - statusLbl.implicitWidth
+                                   - Theme.paddingMedium * 2
+                            text: model.name
+                            truncationMode: TruncationMode.Fade
+                            font.pixelSize: Theme.fontSizeMedium
+                            color: model.notifEnabled
+                                   ? (appRow.highlighted ? Theme.highlightColor : Theme.primaryColor)
+                                   : Theme.rgba(Theme.secondaryColor, 0.55)
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+
+                        Label {
+                            id: statusLbl
+                            text: model.notifEnabled ? "Włączone" : "Wyłączone"
+                            font.pixelSize: Theme.fontSizeExtraSmall
+                            color: model.notifEnabled ? Theme.highlightColor : Theme.rgba(Theme.secondaryColor, 0.45)
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                    }
                 }
             }
         }

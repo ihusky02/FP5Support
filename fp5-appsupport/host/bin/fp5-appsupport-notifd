@@ -29,6 +29,14 @@ IGNORE_PACKAGES = {
     "com.android.providers.downloads",
     "com.android.vending",
 }
+HIDDEN_USER_HELPER_PACKAGES = {
+    "com.fp5.appsupport.bridge",
+    "com.google.android.safetycore",
+    "com.google.android.contactkeys",
+    "com.google.android.verifier",
+    "com.android.vending",
+    "com.android.packageinstaller",
+}
 IGNORE_CATEGORIES = {"transport", "service", "progress"}
 IGNORE_CONF_FILE = Path("/etc/fp5-appsupport-notif-ignore.conf")
 
@@ -37,6 +45,7 @@ NOTIF_TCP_PORT = 29472
 POKE_SOCK_PATH = Path("/run/fp5-appsupport/poke.sock")
 MEDIA_SOCK_PATH = Path("/run/fp5-appsupport/media.sock")
 CALL_SOCK_PATH = Path("/run/fp5-appsupport/call.sock")
+NOTIF_CTL_SOCK_PATH = Path("/run/fp5-appsupport/notif-ctl.sock")
 CALL_STATE_FILE = Path("/run/fp5-appsupport/call_state.json")
 CALL_RINGING_FILE = Path("/run/fp5-appsupport/call_ringing")
 CALL_UI_BIN = Path("/usr/local/bin/fp5-call-ui")
@@ -58,6 +67,11 @@ LISTENER_CONNECTED = threading.Event()
 SEEN_LOCK = threading.Lock()
 SEEN_KEYS: Set[str] = set()
 RECENT_CONTENT: Dict[str, float] = {}
+SF_NOTIF_LOCK = threading.Lock()
+KEY_TO_SF_ID: Dict[str, Tuple[int, str]] = {}  # android_key -> (sailfish_notif_id, pkg)
+IGNORE_LOCK = threading.Lock()
+IGNORE_MTIME_NS = -1
+USER_IGNORED_PKGS: Set[str] = set()
 SYNC_LOCK = threading.Lock()
 LAST_SYNC_TS = 0.0
 ANDROID_WM_LOCK = threading.Lock()
@@ -102,18 +116,50 @@ VALID_MEDIA_KEYS = {
 }
 
 
+def _load_user_ignored_pkgs() -> Set[str]:
+    global IGNORE_MTIME_NS, USER_IGNORED_PKGS
+    with IGNORE_LOCK:
+        try:
+            st = IGNORE_CONF_FILE.stat()
+            if st.st_mtime_ns != IGNORE_MTIME_NS:
+                pkgs: Set[str] = set()
+                for line in IGNORE_CONF_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    line = line.strip()
+                    if line and not line.startswith("#"):
+                        pkgs.add(line)
+                USER_IGNORED_PKGS = pkgs
+                IGNORE_MTIME_NS = st.st_mtime_ns
+        except FileNotFoundError:
+            USER_IGNORED_PKGS = set()
+            IGNORE_MTIME_NS = -1
+        except OSError:
+            pass
+        return set(USER_IGNORED_PKGS)
+
+
+def _save_user_ignored_pkgs(pkgs: Set[str]) -> None:
+    global IGNORE_MTIME_NS, USER_IGNORED_PKGS
+    with IGNORE_LOCK:
+        lines = [
+            "# Per-app Android notification mute list (managed by Sailfish Settings -> Waydroid)",
+            *sorted(p for p in pkgs if p),
+        ]
+        IGNORE_CONF_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = IGNORE_CONF_FILE.with_suffix(".conf.tmp")
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        tmp.replace(IGNORE_CONF_FILE)
+        USER_IGNORED_PKGS = set(pkgs)
+        try:
+            IGNORE_MTIME_NS = IGNORE_CONF_FILE.stat().st_mtime_ns
+        except OSError:
+            IGNORE_MTIME_NS = -1
+
+
 def _is_ignored_pkg(pkg: str) -> bool:
     if pkg in IGNORE_PACKAGES:
         return True
-    try:
-        if IGNORE_CONF_FILE.is_file():
-            for line in IGNORE_CONF_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
-                line = line.strip()
-                if line and not line.startswith("#") and line == pkg:
-                    return True
-    except OSError:
-        pass
-    return False
+    return pkg in _load_user_ignored_pkgs()
 
 
 def _on_sig(_s: int, _f: object) -> None:
@@ -149,20 +195,71 @@ def _drop_privs() -> None:
 
 
 def _clean(s: str) -> str:
-    return s.replace("'", " ").replace('"', " ").replace("\n", " ").strip()
+    return (
+        s.replace("\\", " ")
+        .replace("'", " ")
+        .replace('"', " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
+        .strip()
+    )
 
 
-def send_sailfish_notification(app_name: str, summary: str, body: str, pkg: str) -> bool:
+def close_sailfish_notification(sf_id: int) -> None:
+    if sf_id <= 0:
+        return
+    try:
+        subprocess.run(
+            [
+                "gdbus",
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.Notifications",
+                "--object-path",
+                "/org/freedesktop/Notifications",
+                "--method",
+                "org.freedesktop.Notifications.CloseNotification",
+                str(int(sf_id)),
+            ],
+            env=_user_dbus_env(),
+            preexec_fn=_drop_privs if os.geteuid() == 0 else None,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=4,
+            check=False,
+        )
+    except Exception:
+        pass
+
+
+def send_sailfish_notification(
+    app_name: str, summary: str, body: str, pkg: str, android_key: str = ""
+) -> bool:
     title = _clean(summary) or _clean(app_name) or pkg
     text = _clean(body)[:240]
     icon_file = ICONS_DIR / f"{pkg}.png"
     icon = str(icon_file) if icon_file.is_file() else "icon-m-notifications"
+    ts_iso = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
+
+    replaces_id = 0
+    if android_key:
+        with SF_NOTIF_LOCK:
+            prev = KEY_TO_SF_ID.get(android_key)
+            if prev:
+                replaces_id = prev[0]
+
+    # Persistent Events View notification (swipe left-to-right) + live preview banner & wake
     hints = (
         "{'x-nemo-preview-summary': <'" + title + "'>, "
         "'x-nemo-preview-body': <'" + text + "'>, "
         "'x-nemo-feedback': <'chat_exists'>, "
         "'x-nemo-display-on': <true>, "
         "'x-nemo-priority': <int32 120>, "
+        "'x-nemo-item-count': <int32 1>, "
+        "'x-nemo-timestamp': <'" + ts_iso + "'>, "
+        "'x-nemo-user-removable': <true>, "
+        "'transient': <false>, "
         "'category': <'x-nemo.messaging.im'>}"
     )
     cmd = [
@@ -175,14 +272,15 @@ def send_sailfish_notification(app_name: str, summary: str, body: str, pkg: str)
         "/org/freedesktop/Notifications",
         "--method",
         "org.freedesktop.Notifications.Notify",
+        "--",
         _clean(app_name) or "FP5 AppSupport",
-        "0",
+        str(replaces_id),
         icon,
         title,
         text,
         "[]",
         hints,
-        "5000",
+        "0",
     ]
     try:
         res = subprocess.run(
@@ -194,7 +292,21 @@ def send_sailfish_notification(app_name: str, summary: str, body: str, pkg: str)
             timeout=6,
             check=False,
         )
-        print(f"[fp5-appsupport-notifd] Forwarded {pkg}: {title!r} -> rc={res.returncode}", flush=True)
+        if res.returncode == 0 and android_key:
+            m = re.search(r"uint32\s+(\d+)", res.stdout or "")
+            if m:
+                sf_id = int(m.group(1))
+                with SF_NOTIF_LOCK:
+                    if len(KEY_TO_SF_ID) > 120:
+                        KEY_TO_SF_ID.clear()
+                    KEY_TO_SF_ID[android_key] = (sf_id, pkg)
+        if res.returncode != 0:
+            print(
+                f"[fp5-appsupport-notifd] Forwarded {pkg}: {title!r} -> rc={res.returncode} err={res.stderr.strip()}",
+                flush=True,
+            )
+        else:
+            print(f"[fp5-appsupport-notifd] Forwarded {pkg}: {title!r} -> rc=0", flush=True)
         return res.returncode == 0
     except Exception as exc:
         print(f"[fp5-appsupport-notifd] Notify error for {pkg}: {exc}", flush=True)
@@ -242,6 +354,18 @@ def handle_push_event(raw_line: str) -> None:
         LISTENER_CONNECTED.set()
         _handle_android_call_state(obj)
         return
+    if etype == "notif_removed":
+        LISTENER_CONNECTED.set()
+        key = str(obj.get("key", "")).strip()
+        if key:
+            sf_id = 0
+            with SF_NOTIF_LOCK:
+                entry = KEY_TO_SF_ID.pop(key, None)
+                if entry:
+                    sf_id = entry[0]
+            if sf_id > 0:
+                threading.Thread(target=close_sailfish_notification, args=(sf_id,), daemon=True).start()
+        return
     if etype == "notif":
         LISTENER_CONNECTED.set()
         pkg = str(obj.get("pkg", "")).strip()
@@ -253,15 +377,17 @@ def handle_push_event(raw_line: str) -> None:
         title = str(obj.get("title", "")).strip()
         text = str(obj.get("text", "")).strip()
         app_label = str(obj.get("app", "")).strip() or pkg.split(".")[-1].capitalize()
-        post_time = obj.get("postTime", "")
-        dedup_key = hashlib.sha1(f"{pkg}|{title}|{text}|{post_time}".encode("utf-8")).hexdigest()
+        notif_key = str(obj.get("key", "")).strip()
+        msg_time = obj.get("msgTime") or obj.get("postTime") or ""
+        dedup_key = hashlib.sha1(f"{pkg}|{notif_key}|{title}|{text}|{msg_time}".encode("utf-8")).hexdigest()
         content_key = hashlib.sha1(f"{pkg}|{title}|{text}".encode("utf-8")).hexdigest()
         now = time.time()
         with SEEN_LOCK:
             if dedup_key in SEEN_KEYS:
                 return
             last_t = RECENT_CONTENT.get(content_key, 0.0)
-            if now - last_t < 60.0:
+            # Short 2.5s burst guard (lets rapid WhatsApp reactions & repeated messages through!)
+            if now - last_t < 2.5:
                 return
             SEEN_KEYS.add(dedup_key)
             RECENT_CONTENT[content_key] = now
@@ -271,7 +397,7 @@ def handle_push_event(raw_line: str) -> None:
             if len(RECENT_CONTENT) > 400:
                 RECENT_CONTENT.clear()
                 RECENT_CONTENT[content_key] = now
-        send_sailfish_notification(app_label, title, text, pkg)
+        send_sailfish_notification(app_label, title, text, pkg, android_key=notif_key)
         if pkg in INSTALLER_PACKAGES:
             threading.Thread(target=trigger_launcher_sync, daemon=True).start()
 
@@ -1119,6 +1245,171 @@ def _handle_call_client(conn: socket.socket) -> None:
             pass
 
 
+def _resolve_android_app_label(pkg: str) -> str:
+    """Resolve user-friendly app display name from Sailfish launcher .desktop file or fallback."""
+    apps_dir = DEF_HOME / ".local/share/applications"
+    for fname in (f"fp5-android-{pkg}.desktop", f"waydroid.{pkg}.desktop"):
+        desktop_file = apps_dir / fname
+        if desktop_file.is_file():
+            try:
+                for line in desktop_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("Name="):
+                        val = line.split("=", 1)[1].strip()
+                        if val:
+                            return val
+            except OSError:
+                pass
+    if pkg in MEDIA_APP_NAMES:
+        return MEDIA_APP_NAMES[pkg]
+    tail = pkg.split(".")[-1].replace("_", " ").strip()
+    return tail.capitalize() if tail else pkg
+
+
+def _list_user_android_apps() -> List[Dict[str, object]]:
+    """Return user-installed (3rd-party) Android apps with their notification toggle state."""
+    ignored = _load_user_ignored_pkgs()
+    pkgs: List[str] = []
+    try:
+        res = subprocess.run(
+            [
+                "lxc-attach",
+                "-P",
+                "/var/lib/waydroid/lxc",
+                "-n",
+                "waydroid",
+                "--",
+                "/system/bin/cmd",
+                "package",
+                "list",
+                "packages",
+                "-3",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                line = line.strip()
+                if line.startswith("package:"):
+                    p = line.split(":", 1)[1].strip()
+                    if p and p not in IGNORE_PACKAGES and p not in HIDDEN_USER_HELPER_PACKAGES:
+                        pkgs.append(p)
+    except Exception:
+        pass
+
+    apps: List[Dict[str, object]] = []
+    seen: Set[str] = set()
+    for p in pkgs:
+        if p in seen:
+            continue
+        seen.add(p)
+        icon_file = ICONS_DIR / f"{p}.png"
+        apps.append(
+            {
+                "pkg": p,
+                "name": _resolve_android_app_label(p),
+                "icon": str(icon_file) if icon_file.is_file() else "",
+                "enabled": p not in ignored,
+            }
+        )
+    apps.sort(key=lambda a: str(a.get("name", "")).lower())
+    return apps
+
+
+def _set_app_notif_enabled(pkg: str, enabled: bool) -> Dict[str, object]:
+    p = (pkg or "").strip()
+    if not p or not re.match(r"^[a-zA-Z0-9._]+$", p):
+        return {"ok": False, "error": "invalid package"}
+    ignored = _load_user_ignored_pkgs()
+    if enabled:
+        ignored.discard(p)
+    else:
+        ignored.add(p)
+    _save_user_ignored_pkgs(ignored)
+
+    # If disabling notifications for this app, also clear its active Events View notifications
+    if not enabled:
+        to_close: List[int] = []
+        with SF_NOTIF_LOCK:
+            for k in [k for k, v in KEY_TO_SF_ID.items() if v[1] == p]:
+                entry = KEY_TO_SF_ID.pop(k, None)
+                if entry:
+                    to_close.append(entry[0])
+        for sf_id in to_close:
+            threading.Thread(target=close_sailfish_notification, args=(sf_id,), daemon=True).start()
+
+    print(
+        f"[fp5-appsupport-notifd] Per-app notifications for {p} -> {'ENABLED' if enabled else 'DISABLED'}",
+        flush=True,
+    )
+    return {"ok": True, "pkg": p, "enabled": enabled}
+
+
+def _handle_notif_ctl_client(conn: socket.socket) -> None:
+    try:
+        conn.settimeout(4.0)
+        raw = b""
+        while len(raw) < 4096:
+            chunk = conn.recv(1024)
+            if not chunk:
+                break
+            raw += chunk
+            if b"\n" in raw:
+                break
+        line = raw.decode("utf-8", errors="ignore").strip().splitlines()[0] if raw.strip() else "{}"
+        try:
+            req = json.loads(line) if line.startswith("{") else {"cmd": line}
+        except json.JSONDecodeError:
+            req = {"cmd": "list_apps"}
+        cmd = str(req.get("cmd", "list_apps")).strip().lower()
+        if cmd == "list_apps":
+            resp: Dict[str, object] = {"ok": True, "apps": _list_user_android_apps()}
+        elif cmd == "set_app":
+            resp = _set_app_notif_enabled(str(req.get("pkg", "")), bool(req.get("enabled", True)))
+        else:
+            resp = {"ok": False, "error": f"unknown cmd: {cmd}"}
+        conn.sendall((json.dumps(resp, separators=(",", ":")) + "\n").encode("utf-8"))
+    except Exception:
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def _notif_ctl_server_loop() -> None:
+    NOTIF_CTL_SOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        NOTIF_CTL_SOCK_PATH.unlink()
+    except OSError:
+        pass
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(NOTIF_CTL_SOCK_PATH))
+    os.chmod(str(NOTIF_CTL_SOCK_PATH), 0o666)
+    srv.listen(16)
+    srv.settimeout(1.0)
+    print(f"[fp5-appsupport-notifd] Listening for per-app notification settings on {NOTIF_CTL_SOCK_PATH}", flush=True)
+    while not STOP:
+        try:
+            conn, _ = srv.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            if STOP:
+                break
+            time.sleep(0.5)
+            continue
+        threading.Thread(target=_handle_notif_ctl_client, args=(conn,), daemon=True).start()
+    try:
+        srv.close()
+        NOTIF_CTL_SOCK_PATH.unlink()
+    except OSError:
+        pass
+
+
 def _call_server_loop() -> None:
     CALL_SOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -1297,6 +1588,8 @@ def main() -> int:
     media_thread.start()
     call_thread = threading.Thread(target=_call_server_loop, daemon=True)
     call_thread.start()
+    notif_ctl_thread = threading.Thread(target=_notif_ctl_server_loop, daemon=True)
+    notif_ctl_thread.start()
 
     print("[fp5-appsupport-notifd] Started Sailfish OS Lipstick notification & app-sync bridge.", flush=True)
     # Wait briefly for Android listener to say hello on startup

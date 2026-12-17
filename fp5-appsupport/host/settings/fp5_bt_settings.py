@@ -15,6 +15,7 @@ except ImportError:
     pyotherside = None
 
 BT_SOCK_PATH = "/run/fp5-appsupport/bt.sock"
+NOTIF_CTL_SOCK_PATH = "/run/fp5-appsupport/notif-ctl.sock"
 ANDROID_MEDIA_CFG = os.path.expanduser("~/.config/harbour-galaxybuds/android_media_enabled")
 
 _SWITCH_LOCK = threading.Lock()
@@ -124,3 +125,45 @@ def set_android_media_control(enabled: bool) -> Dict[str, Any]:
     st = get_status()
     _emit(st)
     return st
+
+
+def _notif_ctl_rpc(req: Dict[str, Any], timeout: float = 5.0) -> Optional[Dict[str, Any]]:
+    if not os.path.exists(NOTIF_CTL_SOCK_PATH):
+        return None
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(timeout)
+        s.connect(NOTIF_CTL_SOCK_PATH)
+        s.sendall((json.dumps(req) + "\n").encode("utf-8"))
+        data = b""
+        while len(data) < 262144:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            data += chunk
+            if b"\n" in data:
+                break
+        if data:
+            return json.loads(data.decode("utf-8", errors="ignore").splitlines()[0])
+    except Exception:
+        pass
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+    return None
+
+
+def list_user_apps() -> Dict[str, Any]:
+    resp = _notif_ctl_rpc({"cmd": "list_apps"}, timeout=6.0)
+    if not resp or not resp.get("ok"):
+        return {"ok": False, "apps": []}
+    return {"ok": True, "apps": resp.get("apps") or []}
+
+
+def set_app_notifications(pkg: str, enabled: bool) -> Dict[str, Any]:
+    resp = _notif_ctl_rpc({"cmd": "set_app", "pkg": str(pkg or ""), "enabled": bool(enabled)}, timeout=4.0)
+    if not resp:
+        return {"ok": False, "pkg": pkg, "enabled": bool(enabled)}
+    return resp

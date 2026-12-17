@@ -11,6 +11,7 @@ import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Parcelable;
 import android.service.notification.NotificationListenerService;
 import android.service.notification.StatusBarNotification;
 import android.util.Log;
@@ -60,10 +61,12 @@ public class FP5NotificationListener extends NotificationListenerService {
     ));
 
     private static final int MAX_ACTIVE_CALLS = 8;
+    private static final int MAX_TRACKED_NOTIFS = 120;
     private static final long MAX_CALL_TTL_MS = 2L * 60L * 60L * 1000L; // 2 hours
 
     private static final ExecutorService EXEC = Executors.newSingleThreadExecutor();
     private final ConcurrentHashMap<String, ActiveCall> activeCalls = new ConcurrentHashMap<>();
+    private final Set<String> forwardedNotifKeys = ConcurrentHashMap.newKeySet();
     private boolean receiverRegistered = false;
 
     private static final class ActiveCall {
@@ -113,6 +116,7 @@ public class FP5NotificationListener extends NotificationListenerService {
     public void onDestroy() {
         unregisterCallReceiver();
         activeCalls.clear();
+        forwardedNotifKeys.clear();
         super.onDestroy();
     }
 
@@ -163,6 +167,7 @@ public class FP5NotificationListener extends NotificationListenerService {
     @Override
     public void onListenerDisconnected() {
         activeCalls.clear();
+        forwardedNotifKeys.clear();
         super.onListenerDisconnected();
     }
 
@@ -175,6 +180,17 @@ public class FP5NotificationListener extends NotificationListenerService {
         if (removed != null) {
             Log.i(TAG, "Call notification removed: pkg=" + removed.pkg + " key=" + key);
             sendCallStateAsync("ended", removed);
+            return;
+        }
+        if (forwardedNotifKeys.remove(key)) {
+            try {
+                JSONObject obj = new JSONObject();
+                obj.put("type", "notif_removed");
+                obj.put("key", key);
+                obj.put("pkg", sbn.getPackageName() != null ? sbn.getPackageName() : "");
+                sendJsonAsync(obj);
+            } catch (Exception ignored) {
+            }
         }
     }
 
@@ -210,14 +226,95 @@ public class FP5NotificationListener extends NotificationListenerService {
         if (extras.containsKey(Notification.EXTRA_MEDIA_SESSION)) return;
         String tmpl = extras.getString(Notification.EXTRA_TEMPLATE);
         if (tmpl != null && tmpl.contains("MediaStyle")) return;
+        CharSequence convTitleCs = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE);
         CharSequence titleCs = extras.getCharSequence(Notification.EXTRA_TITLE);
-        CharSequence textCs = extras.getCharSequence(Notification.EXTRA_TEXT);
-        if (textCs == null) {
-            textCs = extras.getCharSequence(Notification.EXTRA_BIG_TEXT);
+        String title = (convTitleCs != null && convTitleCs.length() > 0)
+                ? convTitleCs.toString().trim()
+                : (titleCs != null ? titleCs.toString().trim() : "");
+
+        String text = "";
+        long msgTime = sbn.getPostTime();
+
+        // 1. Prefer Android MessagingStyle EXTRA_MESSAGES (WhatsApp/Telegram/Signal reactions & latest chat message!)
+        try {
+            Parcelable[] msgs = extras.getParcelableArray(Notification.EXTRA_MESSAGES);
+            if (msgs != null && msgs.length > 0) {
+                for (int i = msgs.length - 1; i >= 0; i--) {
+                    if (!(msgs[i] instanceof Bundle)) continue;
+                    Bundle mb = (Bundle) msgs[i];
+                    CharSequence mt = mb.getCharSequence("text");
+                    String mtStr = mt != null ? mt.toString().trim() : "";
+                    if (mtStr.isEmpty()) continue;
+
+                    String senderName = "";
+                    try {
+                        Object sp = mb.get("sender_person");
+                        if (sp instanceof Person) {
+                            CharSequence pn = ((Person) sp).getName();
+                            if (pn != null) senderName = pn.toString().trim();
+                        }
+                    } catch (Exception ignored) {
+                    }
+                    if (senderName.isEmpty()) {
+                        CharSequence sc = mb.getCharSequence("sender");
+                        if (sc != null) senderName = sc.toString().trim();
+                    }
+
+                    long tVal = mb.getLong("time", 0L);
+                    if (tVal > 0L) msgTime = tVal;
+
+                    if (title.isEmpty() && !senderName.isEmpty()) {
+                        title = senderName;
+                        text = mtStr;
+                    } else if (!senderName.isEmpty()
+                            && !senderName.equalsIgnoreCase(title)
+                            && !mtStr.startsWith(senderName + ":")) {
+                        text = senderName + ": " + mtStr;
+                    } else {
+                        text = mtStr;
+                    }
+                    break;
+                }
+            }
+        } catch (Exception ignored) {
         }
-        String title = titleCs != null ? titleCs.toString().trim() : "";
-        String text = textCs != null ? textCs.toString().trim() : "";
+
+        // 2. Fallback: InboxStyle EXTRA_TEXT_LINES (latest line)
+        if (text.isEmpty()) {
+            try {
+                CharSequence[] lines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
+                if (lines != null && lines.length > 0) {
+                    for (int i = lines.length - 1; i >= 0; i--) {
+                        if (lines[i] != null && lines[i].toString().trim().length() > 0) {
+                            text = lines[i].toString().trim();
+                            break;
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        // 3. Fallback: EXTRA_BIG_TEXT -> EXTRA_TEXT
+        if (text.isEmpty()) {
+            CharSequence bigCs = extras.getCharSequence(Notification.EXTRA_BIG_TEXT);
+            if (bigCs != null && bigCs.toString().trim().length() > 0) {
+                text = bigCs.toString().trim();
+            } else {
+                CharSequence textCs = extras.getCharSequence(Notification.EXTRA_TEXT);
+                if (textCs != null) text = textCs.toString().trim();
+            }
+        }
+
         if (title.isEmpty() && text.isEmpty()) return;
+
+        String notifKey = sbn.getKey() != null ? sbn.getKey() : "";
+        if (!notifKey.isEmpty()) {
+            if (forwardedNotifKeys.size() > MAX_TRACKED_NOTIFS) {
+                forwardedNotifKeys.clear();
+            }
+            forwardedNotifKeys.add(notifKey);
+        }
 
         String appLabel = resolveAppLabel(pkg);
         try {
@@ -228,8 +325,9 @@ public class FP5NotificationListener extends NotificationListenerService {
             obj.put("title", title);
             obj.put("text", text);
             obj.put("category", n.category != null ? n.category : "");
-            obj.put("key", sbn.getKey() != null ? sbn.getKey() : "");
+            obj.put("key", notifKey);
             obj.put("postTime", sbn.getPostTime());
+            obj.put("msgTime", msgTime);
             sendJsonAsync(obj);
         } catch (Exception e) {
             Log.w(TAG, "Failed encoding notification JSON: " + e.getMessage());
