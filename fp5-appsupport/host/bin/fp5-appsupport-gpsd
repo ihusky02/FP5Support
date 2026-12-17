@@ -17,6 +17,7 @@ import math
 import os
 import pwd
 import re
+import select
 import signal
 import socket
 import subprocess
@@ -30,6 +31,7 @@ from typing import Any, Dict, List, Optional, Tuple
 RUN_DIR = Path("/run/fp5-appsupport")
 SOCK_PATH = RUN_DIR / "gps.sock"
 DISPLAY_STATE_FILE = RUN_DIR / "display_state"
+WAYDROID_PROCS_FILE = Path("/sys/fs/cgroup/cpuset/lxc.payload.waydroid/cgroup.procs")
 TCP_HOST = "0.0.0.0"
 TCP_PORT = 29470
 
@@ -203,7 +205,7 @@ def query_geoclue_satellites(dest: str, obj_path: str) -> int:
     return 0
 
 
-def ensure_geoclue_reference() -> None:
+def ensure_geoclue_reference() -> bool:
     """Ask geoclue-hybris to stay active by calling AddReference on session/system bus."""
     for bus_flag in ("--session", "--system"):
         res = run_cmd(
@@ -221,7 +223,83 @@ def ensure_geoclue_reference() -> None:
             timeout=2,
         )
         if res.returncode == 0:
+            return True
+    return False
+
+
+def release_geoclue_reference() -> None:
+    """Release geoclue-hybris reference so Qualcomm GNSS hardware can power down completely."""
+    for bus_flag in ("--session", "--system"):
+        res = run_cmd(
+            [
+                "gdbus",
+                "call",
+                bus_flag,
+                "--dest",
+                HYBRIS_DEST,
+                "--object-path",
+                HYBRIS_PATH,
+                "--method",
+                "org.freedesktop.Geoclue.RemoveReference",
+            ],
+            timeout=2,
+        )
+        if res.returncode == 0:
             return
+
+
+def _waydroid_running() -> bool:
+    try:
+        return WAYDROID_PROCS_FILE.is_file() and bool(WAYDROID_PROCS_FILE.read_text(encoding="utf-8", errors="ignore").strip())
+    except OSError:
+        return False
+
+
+def _android_needs_gps() -> bool:
+    """Return True only when an Android app actively holds a non-OFF gps or fused location request."""
+    if not _waydroid_running():
+        return False
+    try:
+        res = subprocess.run(
+            [
+                "lxc-attach",
+                "-P",
+                "/var/lib/waydroid/lxc",
+                "-n",
+                "waydroid",
+                "--",
+                "/system/bin/dumpsys",
+                "location",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return False
+        text = res.stdout
+        start = text.find("Location Providers:")
+        if start < 0:
+            return False
+        end = text.find("Historical Aggregate Location Provider Data:", start)
+        section = text[start:end] if end > start else text[start : start + 4096]
+        in_target = False
+        for line in section.splitlines():
+            s = line.strip()
+            if s.startswith(("gps provider", "fused provider")):
+                in_target = True
+                continue
+            if s.endswith(":") and "provider" in s:
+                in_target = False
+                continue
+            if in_target and s.startswith("service: ProviderRequest["):
+                if "ProviderRequest[OFF]" not in s:
+                    return True
+                in_target = False
+    except Exception:
+        return False
+    return False
 
 
 def _read_display_state() -> str:
@@ -267,7 +345,15 @@ class GpsBroadcastServer:
         self.clients: List[socket.socket] = []
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
+        self._wake_r, self._wake_w = os.pipe()
         self.latest_line = json.dumps({"valid": False, "satellites": 0, "ts": time.time()}) + "\n"
+
+    def request_stop(self) -> None:
+        self.stop_event.set()
+        try:
+            os.write(self._wake_w, b"x")
+        except OSError:
+            pass
 
     def _add_client(self, conn: socket.socket) -> None:
         conn.settimeout(5.0)
@@ -279,13 +365,13 @@ class GpsBroadcastServer:
                 pass
 
     def _accept_loop(self, srv: socket.socket, label: str) -> None:
-        srv.settimeout(1.0)
         while not self.stop_event.is_set():
             try:
+                rlist, _, _ = select.select([srv, self._wake_r], [], [])
+                if self.stop_event.is_set() or self._wake_r in rlist:
+                    break
                 conn, _ = srv.accept()
                 self._add_client(conn)
-            except socket.timeout:
-                continue
             except OSError:
                 if self.stop_event.is_set():
                     break
@@ -331,59 +417,65 @@ class GpsBroadcastServer:
         unix_srv.listen(8)
         threading.Thread(target=self._accept_loop, args=(unix_srv, "unix"), daemon=True).start()
 
-        print(f"[fp5-appsupport-gpsd] Listening on TCP :{self.tcp_port} and {self.sock_path}", flush=True)
-        ref_tick = 0
-        last_valid = False
-        invalid_off_streak = 0
+        print(f"[fp5-appsupport-gpsd] Listening on TCP :{self.tcp_port} and {self.sock_path} (on-demand GNSS)", flush=True)
+        has_geoclue_ref = False
+        active_gps = False
+        last_demand_check = 0.0
         while not self.stop_event.is_set():
             with self.lock:
                 has_clients = len(self.clients) > 0
             if not has_clients:
-                last_valid = False
-                invalid_off_streak = 0
-                self.stop_event.wait(2.0)
+                if has_geoclue_ref:
+                    release_geoclue_reference()
+                    has_geoclue_ref = False
+                active_gps = False
+                self.stop_event.wait(10.0)
                 continue
 
             disp = _read_display_state()
-            # When screen is OFF and no active GPS fix is running, let GNSS hardware sleep completely
-            if disp == "off" and not last_valid:
-                hb = json.dumps({"valid": False, "satellites": 0, "idle": True, "ts": time.time()}, separators=(",", ":")) + "\n"
-                self.latest_line = hb
-                self._broadcast(hb.encode("utf-8"))
-                # Wake up early if display turns back on
-                for _ in range(20):
-                    if self.stop_event.wait(1.0) or _read_display_state() != "off":
-                        break
+            now = time.monotonic()
+
+            # When screen is OFF and no Android app was actively navigating/using GPS,
+            # let Qualcomm GNSS and Waydroid sleep completely (0 gdbus forks, 0 TCP wakeups).
+            if disp == "off" and not active_gps:
+                if has_geoclue_ref:
+                    release_geoclue_reference()
+                    has_geoclue_ref = False
+                self.stop_event.wait(30.0)
                 continue
 
-            if disp == "on" and ref_tick % 30 == 0:
-                ensure_geoclue_reference()
-            ref_tick += 1
+            # Re-verify Android GPS demand every 6s (or immediately when idle)
+            demand_interval = 6.0 if active_gps else 0.0
+            if (now - last_demand_check) >= demand_interval:
+                active_gps = _android_needs_gps()
+                last_demand_check = now
+
+            if not active_gps:
+                if has_geoclue_ref:
+                    release_geoclue_reference()
+                    has_geoclue_ref = False
+                    print("[fp5-appsupport-gpsd] No active Android GPS listeners; released GNSS hardware.", flush=True)
+                self.stop_event.wait(30.0 if disp == "off" else 8.0)
+                continue
+
+            if not has_geoclue_ref:
+                has_geoclue_ref = ensure_geoclue_reference()
+                print("[fp5-appsupport-gpsd] Active Android GPS request detected; acquired GNSS hardware.", flush=True)
 
             fix = poll_fix()
             is_valid = bool(fix.get("valid"))
-            if disp == "off":
-                if is_valid:
-                    invalid_off_streak = 0
-                else:
-                    invalid_off_streak += 1
-                    if invalid_off_streak >= 6:
-                        last_valid = False
-            else:
-                last_valid = is_valid
-                invalid_off_streak = 0
-
             line = json.dumps(fix, separators=(",", ":")) + "\n"
             self.latest_line = line
             self._broadcast(line.encode("utf-8"))
 
-            if disp == "off":
-                wait_sec = 5.0
-            elif is_valid:
-                wait_sec = self.interval
+            if is_valid:
+                wait_sec = self.interval if disp != "off" else max(2.0, self.interval * 2.0)
             else:
                 wait_sec = max(3.0, self.interval * 3.0)
             self.stop_event.wait(wait_sec)
+
+        if has_geoclue_ref:
+            release_geoclue_reference()
         return 0
 
 
@@ -402,7 +494,7 @@ def main() -> int:
     srv = GpsBroadcastServer(args.port, SOCK_PATH, args.interval)
 
     def _handle_sig(_sig: int, _frame: Any) -> None:
-        srv.stop_event.set()
+        srv.request_stop()
 
     signal.signal(signal.SIGINT, _handle_sig)
     signal.signal(signal.SIGTERM, _handle_sig)

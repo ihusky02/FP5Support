@@ -111,6 +111,17 @@ if [ -d "${APP_DIR}/host/settings" ]; then
     chmod 0644 /usr/share/waydroid/settings/Waydroid.qml /usr/share/waydroid/settings/fp5_bt_settings.py
 fi
 
+# Sailfish OS Settings -> Battery hourly usage chart & Top 5 processes
+if [ -d "${APP_DIR}/host/settings/battery" ]; then
+    mkdir -p /usr/share/jolla-settings/pages/battery /var/lib/fp5-appsupport
+    if [ -f /usr/share/jolla-settings/pages/battery/mainpage.qml ] && [ ! -f /usr/share/jolla-settings/pages/battery/mainpage.qml.orig ]; then
+        cp -a /usr/share/jolla-settings/pages/battery/mainpage.qml /usr/share/jolla-settings/pages/battery/mainpage.qml.orig
+    fi
+    cp -a "${APP_DIR}/host/settings/battery/mainpage.qml" /usr/share/jolla-settings/pages/battery/mainpage.qml
+    cp -a "${APP_DIR}/host/settings/battery/fp5_battery_stats.py" /usr/share/jolla-settings/pages/battery/fp5_battery_stats.py
+    chmod 0644 /usr/share/jolla-settings/pages/battery/mainpage.qml /usr/share/jolla-settings/pages/battery/fp5_battery_stats.py
+fi
+
 # Native Sailfish OS Lockscreen / Home incoming VoIP call UI (WhatsApp / Telegram / Signal)
 if [ -d "${APP_DIR}/host/call-ui" ]; then
     mkdir -p /usr/share/fp5-call-ui/qml

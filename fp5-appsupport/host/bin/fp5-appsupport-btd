@@ -12,6 +12,7 @@ import argparse
 import json
 import os
 import re
+import select
 import signal
 import socket
 import subprocess
@@ -25,10 +26,32 @@ RUN_DIR = Path("/run/fp5-appsupport")
 SOCK_PATH = RUN_DIR / "bt.sock"
 HCI_SOCK_PATH = RUN_DIR / "bt-hci.sock"
 STATE_FILE = RUN_DIR / "bt-mode.json"
+DISPLAY_STATE_FILE = RUN_DIR / "display_state"
+WAYDROID_PROCS_FILE = Path("/sys/fs/cgroup/cpuset/lxc.payload.waydroid/cgroup.procs")
 HCI_PROXY_BIN = Path("/usr/local/bin/fp5-bt-hci-proxy")
 TCP_HOST = "0.0.0.0"
 TCP_PORT = 29471
 ADAPTER_PATH = "/org/bluez/hci0"
+
+
+def _display_is_off() -> bool:
+    try:
+        return DISPLAY_STATE_FILE.is_file() and DISPLAY_STATE_FILE.read_text(encoding="utf-8", errors="ignore").strip() == "off"
+    except OSError:
+        return False
+
+
+def _waydroid_init_pid() -> int:
+    """Zero-fork check for running Waydroid container PID."""
+    try:
+        if WAYDROID_PROCS_FILE.is_file():
+            for line in WAYDROID_PROCS_FILE.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = line.strip()
+                if s.isdigit():
+                    return int(s)
+    except OSError:
+        pass
+    return 0
 
 
 def run_cmd(cmd: List[str], timeout: int = 8) -> subprocess.CompletedProcess:
@@ -42,6 +65,17 @@ class BluetoothBridge:
         self.lock = threading.Lock()
         self.subscribers: List[socket.socket] = []
         self.stop_event = threading.Event()
+        self._wake_r, self._wake_w = os.pipe()
+        self._probe_cache: Optional[Dict[str, Any]] = None
+        self._probe_cache_ts: float = 0.0
+        self._shared_verified_pid: int = 0
+
+    def request_stop(self) -> None:
+        self.stop_event.set()
+        try:
+            os.write(self._wake_w, b"x")
+        except OSError:
+            pass
 
     def _dbus_get_managed_objects(self) -> str:
         res = run_cmd(
@@ -74,6 +108,14 @@ class BluetoothBridge:
         return f"/org/bluez/hci{self._active_hci_id()}"
 
     def _is_bt_powered(self) -> bool:
+        try:
+            import dbus  # type: ignore
+
+            bus = dbus.SystemBus()
+            props = dbus.Interface(bus.get_object("org.bluez", self._adapter_path()), "org.freedesktop.DBus.Properties")
+            return bool(props.Get("org.bluez.Adapter1", "Powered"))
+        except Exception:
+            pass
         res = run_cmd(
             [
                 "gdbus",
@@ -165,20 +207,29 @@ class BluetoothBridge:
     def _list_bluez_devices(self) -> List[Dict[str, Any]]:
         return self._dbus_scan_and_list(do_scan=False)
 
-    def probe_hci(self) -> Dict[str, Any]:
+    def probe_hci(self, force: bool = False) -> Dict[str, Any]:
+        now = time.monotonic()
+        if not force and self._probe_cache is not None and (now - self._probe_cache_ts) < 60.0:
+            return dict(self._probe_cache)
         if HCI_PROXY_BIN.is_file() and os.access(str(HCI_PROXY_BIN), os.X_OK):
             res = run_cmd([str(HCI_PROXY_BIN), "--probe"], timeout=4)
             if res.returncode == 0 and res.stdout.strip().startswith("{"):
                 try:
-                    return json.loads(res.stdout.strip())
+                    parsed = json.loads(res.stdout.strip())
+                    self._probe_cache = dict(parsed)
+                    self._probe_cache_ts = now
+                    return parsed
                 except json.JSONDecodeError:
                     pass
-        return {
+        fallback = {
             "af_bluetooth": False,
             "vhci": Path("/dev/vhci").exists(),
             "hwbinder": Path("/dev/hwbinder").exists(),
             "adapters": [],
         }
+        self._probe_cache = dict(fallback)
+        self._probe_cache_ts = now
+        return fallback
 
     def snapshot(self) -> Dict[str, Any]:
         return {
@@ -212,19 +263,37 @@ class BluetoothBridge:
         run_cmd(["rfkill", "unblock", "bluetooth"], timeout=3)
 
     def _lxc_is_running(self) -> bool:
+        if _waydroid_init_pid() > 0:
+            return True
         res = run_cmd(["lxc-info", "-P", "/var/lib/waydroid/lxc", "-n", "waydroid", "-sH"], timeout=3)
         return res.returncode == 0 and res.stdout.strip() == "RUNNING"
 
     def _android_boot_completed(self) -> bool:
         if not self._lxc_is_running():
             return False
-        res = run_cmd(["waydroid", "shell", "--", "getprop", "sys.boot_completed"], timeout=4)
+        res = run_cmd(
+            ["lxc-attach", "-P", "/var/lib/waydroid/lxc", "-n", "waydroid", "--", "/system/bin/getprop", "sys.boot_completed"],
+            timeout=4,
+        )
         return res.returncode == 0 and res.stdout.strip() == "1"
 
     def _android_bt_setting(self) -> str:
-        if not self._android_boot_completed():
+        if not self._lxc_is_running():
             return ""
-        res = run_cmd(["waydroid", "shell", "--", "settings", "get", "global", "bluetooth_on"], timeout=4)
+        res = run_cmd(
+            [
+                "lxc-attach",
+                "-P",
+                "/var/lib/waydroid/lxc",
+                "-n",
+                "waydroid",
+                "--",
+                "/system/bin/sh",
+                "-c",
+                '[ "$(/system/bin/getprop sys.boot_completed)" = "1" ] && /system/bin/settings get global bluetooth_on',
+            ],
+            timeout=5,
+        )
         return res.stdout.strip() if res.returncode == 0 else ""
 
     def _waydroid_bt_control(self, enable: bool) -> None:
@@ -234,31 +303,37 @@ class BluetoothBridge:
                 return
             if enable:
                 grant_cmd = (
-                    "setprop bluetooth.device.class_of_device 90,2,12; "
-                    "setprop bluetooth.device.default_name 'Fairphone 5'; "
-                    "setprop bluetooth.profile.gatt.enabled true; "
-                    "setprop bluetooth.profile.hfp.ag.enabled true; "
-                    "setprop bluetooth.profile.hid.host.enabled true; "
+                    "/system/bin/setprop bluetooth.device.class_of_device 90,2,12; "
+                    "/system/bin/setprop bluetooth.device.default_name 'Fairphone 5'; "
+                    "/system/bin/setprop bluetooth.profile.gatt.enabled true; "
+                    "/system/bin/setprop bluetooth.profile.hfp.ag.enabled true; "
+                    "/system/bin/setprop bluetooth.profile.hid.host.enabled true; "
                     "for p in BLUETOOTH_CONNECT BLUETOOTH_SCAN BLUETOOTH_ADVERTISE "
                     "ACCESS_FINE_LOCATION ACCESS_COARSE_LOCATION POST_NOTIFICATIONS; do "
-                    "pm grant com.android.bluetooth android.permission.$p 2>/dev/null || true; "
-                    "done; settings put global bluetooth_on 1; svc bluetooth enable"
+                    "/system/bin/pm grant com.android.bluetooth android.permission.$p 2>/dev/null || true; "
+                    "done; /system/bin/settings put global bluetooth_on 1; /system/bin/svc bluetooth enable"
                 )
-                run_cmd(["waydroid", "shell", "--", "sh", "-c", grant_cmd], timeout=12)
+                run_cmd(
+                    ["lxc-attach", "-P", "/var/lib/waydroid/lxc", "-n", "waydroid", "--", "/system/bin/sh", "-c", grant_cmd],
+                    timeout=12,
+                )
             else:
                 run_cmd(
                     [
+                        "lxc-attach",
+                        "-P",
+                        "/var/lib/waydroid/lxc",
+                        "-n",
                         "waydroid",
-                        "shell",
                         "--",
-                        "sh",
+                        "/system/bin/sh",
                         "-c",
-                        "settings put global bluetooth_on 0; svc bluetooth disable; "
-                        "cmd media_session volume --stream 3 --set 15 >/dev/null 2>&1 || true",
+                        "/system/bin/settings put global bluetooth_on 0; /system/bin/svc bluetooth disable; "
+                        "/system/bin/cmd media_session volume --stream 3 --set 15 >/dev/null 2>&1 || true",
                     ],
                     timeout=6,
                 )
-                time.sleep(1.2)
+                time.sleep(1.0)
         except Exception as exc:
             print(f"[fp5-appsupport-btd] warn: waydroid BT control ({enable}) failed: {exc}", flush=True)
 
@@ -344,6 +419,8 @@ class BluetoothBridge:
                 self._save_state()
         if need_android_enable:
             threading.Thread(target=self._waydroid_bt_control, args=(True,), daemon=True).start()
+        self._probe_cache = None
+        self._shared_verified_pid = 0
         snap = self.snapshot()
         self.broadcast(snap)
         return snap
@@ -411,19 +488,14 @@ class BluetoothBridge:
                         self.subscribers.append(conn)
                     last_snap = self.snapshot()
                     conn.sendall((json.dumps(last_snap, separators=(",", ":")) + "\n").encode("utf-8"))
-                    disp_file = RUN_DIR / "display_state"
                     while not self.stop_event.is_set():
+                        off = _display_is_off()
+                        # When screen is OFF, avoid spawning probes; send cached keepalive every 60s
+                        wait_s = 60.0 if off else 15.0
+                        if self.stop_event.wait(wait_s):
+                            return
                         try:
-                            disp = disp_file.read_text(encoding="utf-8", errors="ignore").strip() if disp_file.is_file() else "on"
-                        except Exception:
-                            disp = "on"
-                        # When screen is OFF, avoid spawning gdbus/hci-probe; send lightweight cached keepalive every 25s
-                        wait_s = 25 if disp == "off" else 10
-                        for _ in range(wait_s):
-                            if self.stop_event.wait(1.0):
-                                return
-                        try:
-                            if disp != "off":
+                            if not _display_is_off():
                                 last_snap = self.snapshot()
                             conn.sendall((json.dumps(last_snap, separators=(",", ":")) + "\n").encode("utf-8"))
                         except OSError:
@@ -452,13 +524,13 @@ class BluetoothBridge:
                 pass
 
     def _accept_loop(self, srv: socket.socket) -> None:
-        srv.settimeout(1.0)
         while not self.stop_event.is_set():
             try:
+                rlist, _, _ = select.select([srv, self._wake_r], [], [])
+                if self.stop_event.is_set() or self._wake_r in rlist:
+                    break
                 conn, _ = srv.accept()
                 threading.Thread(target=self._handle_client, args=(conn,), daemon=True).start()
-            except socket.timeout:
-                continue
             except OSError:
                 if self.stop_event.is_set():
                     break
@@ -492,11 +564,15 @@ class BluetoothBridge:
 
         print(f"[fp5-appsupport-btd] Listening on TCP :{port} and {SOCK_PATH} (mode={self.mode})", flush=True)
         proxy_restart_failures = 0
-        was_booted = False
+        android_enabled_pid = 0
         while not self.stop_event.is_set():
-            self.stop_event.wait(2.0)
-            if self.stop_event.is_set():
+            if self.mode == "android":
+                wait_s = 12.0 if _display_is_off() else 5.0
+            else:
+                wait_s = 60.0 if _display_is_off() else 20.0
+            if self.stop_event.wait(wait_s):
                 break
+            wd_pid = _waydroid_init_pid()
             if self.mode == "android":
                 # Watchdog 1: auto-restart fp5-bt-hci-proxy if it died unexpectedly
                 with self.lock:
@@ -511,17 +587,28 @@ class BluetoothBridge:
                     proxy_restart_failures = 0
                     self.handoff("sailfish")
                     continue
-                # Watchdog 2: if Android finished booting while already in android BT mode, enable BT once
-                now_booted = self._android_boot_completed()
-                if now_booted and not was_booted:
-                    threading.Thread(target=self._waydroid_bt_control, args=(True,), daemon=True).start()
-                was_booted = now_booted
+                # Watchdog 2: if Android finished booting while already in android BT mode, enable BT once per container boot
+                if wd_pid > 0 and wd_pid != android_enabled_pid:
+                    if self._android_boot_completed():
+                        android_enabled_pid = wd_pid
+                        threading.Thread(target=self._waydroid_bt_control, args=(True,), daemon=True).start()
+                elif wd_pid == 0:
+                    android_enabled_pid = 0
             else:
-                was_booted = False
-                # Watchdog 3: in shared mode, prevent com.android.bluetooth from crash-looping if bluetooth_on=1
-                if self._android_bt_setting() == "1":
-                    print("[fp5-appsupport-btd] Watchdog: shared mode active but Android bluetooth_on=1; disabling Android BT cleanly.", flush=True)
-                    self._waydroid_bt_control(False)
+                android_enabled_pid = 0
+                # Watchdog 3: in shared mode, verify bluetooth_on=0 ONCE per Waydroid container boot
+                # (eliminates ~129,600 subprocess forks/day while still guarding against boot crash-loops)
+                if wd_pid == 0:
+                    self._shared_verified_pid = 0
+                elif wd_pid != self._shared_verified_pid:
+                    bt_val = self._android_bt_setting()
+                    if bt_val == "1":
+                        print("[fp5-appsupport-btd] Watchdog: shared mode active but Android bluetooth_on=1; disabling Android BT cleanly.", flush=True)
+                        self._waydroid_bt_control(False)
+                        if self._android_bt_setting() != "1":
+                            self._shared_verified_pid = wd_pid
+                    elif bt_val in ("0", "null"):
+                        self._shared_verified_pid = wd_pid
 
         if self.mode == "android":
             self.handoff("sailfish")
@@ -567,7 +654,7 @@ def main() -> int:
         br = BluetoothBridge()
 
         def _sig(_s: int, _f: Any) -> None:
-            br.stop_event.set()
+            br.request_stop()
 
         signal.signal(signal.SIGINT, _sig)
         signal.signal(signal.SIGTERM, _sig)

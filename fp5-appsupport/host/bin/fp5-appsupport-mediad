@@ -342,10 +342,17 @@ def main() -> int:
 
     def _tick() -> bool:
         try:
-            if not _bridge_enabled() or _native_sailfish_player_is_playing(bus):
+            disp_on = _display_is_on()
+            if not _bridge_enabled():
                 inactive_streak[0] = 0
                 player.unpublish()
-                GLib.timeout_add_seconds(3, _tick)
+                GLib.timeout_add_seconds(10 if disp_on else 30, _tick)
+                return False
+
+            if (disp_on or player._registered) and _native_sailfish_player_is_playing(bus):
+                inactive_streak[0] = 0
+                player.unpublish()
+                GLib.timeout_add_seconds(5 if disp_on else 15, _tick)
                 return False
 
             st = _media_rpc({"cmd": "status"})
@@ -357,21 +364,24 @@ def main() -> int:
                     player.ensure_published(initial_state=st)
                 else:
                     player.update_from_android(st)
-                delay = 2 if (st.get("playing") or _display_is_on()) else 5
+                if st.get("playing"):
+                    delay = 2 if disp_on else 4
+                else:
+                    delay = 6 if disp_on else 12
             elif st.get("available") and not st.get("active"):
                 inactive_streak[0] += 1
                 if inactive_streak[0] >= 3:
                     player.unpublish()
-                delay = 3 if _display_is_on() else 6
+                delay = 5 if disp_on else 30
             else:
                 # Transient RPC/container hiccup: keep published briefly to avoid
                 # flickering Sailfish Lockscreen media controls in pocket.
                 inactive_streak[0] += 1
                 if inactive_streak[0] >= 5:
                     player.unpublish()
-                delay = 3 if _display_is_on() else 8
+                delay = 5 if disp_on else 30
         except Exception:
-            delay = 5
+            delay = 10
         GLib.timeout_add_seconds(delay, _tick)
         return False
 

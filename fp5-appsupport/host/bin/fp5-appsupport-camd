@@ -176,10 +176,15 @@ def handle_client(conn: socket.socket) -> None:
 def main() -> None:
     global RUNNING
     Gst.init(None)
+    wake_r, wake_w = os.pipe()
 
     def _sig(_s, _f):
         global RUNNING
         RUNNING = False
+        try:
+            os.write(wake_w, b"x")
+        except OSError:
+            pass
 
     signal.signal(signal.SIGTERM, _sig)
     signal.signal(signal.SIGINT, _sig)
@@ -194,14 +199,14 @@ def main() -> None:
     srv.bind(SOCK_PATH)
     os.chmod(SOCK_PATH, 0o666)
     srv.listen(4)
-    srv.settimeout(1.0)
     log(f"Listening on {SOCK_PATH} (Fairphone 5 droidcamsrc -> Android V4L2 bridge)")
 
     while RUNNING:
         try:
+            rlist, _, _ = select.select([srv, wake_r], [], [])
+            if not RUNNING or wake_r in rlist:
+                break
             conn, _ = srv.accept()
-        except socket.timeout:
-            continue
         except OSError:
             break
         t = threading.Thread(target=handle_client, args=(conn,), daemon=True)
@@ -212,6 +217,11 @@ def main() -> None:
         os.unlink(SOCK_PATH)
     except Exception:
         pass
+    for fd in (wake_r, wake_w):
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     log("Exited cleanly.")
 
 

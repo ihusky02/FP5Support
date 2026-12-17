@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import signal
@@ -24,7 +25,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 try:
     import dbus
@@ -35,6 +36,8 @@ RUN_DIR = Path("/run/fp5-appsupport")
 DISPLAY_STATE_FILE = RUN_DIR / "display_state"
 POWER_STATE_FILE = RUN_DIR / "power_state"
 CALL_RINGING_FILE = RUN_DIR / "call_ringing"
+BATTERY_HISTORY_FILE = Path("/var/lib/fp5-appsupport/battery_history.json")
+BATTERY_SYSFS_DIR = Path("/sys/class/power_supply/battery")
 
 VOIP_DOZE_WHITELIST = (
     "com.whatsapp",
@@ -78,12 +81,15 @@ OFF_CPUSETS: Dict[str, str] = {
 }
 
 DOZE_DELAY_SEC = 15.0
+SENSOR_RESTRICT_DELAY_SEC = 5.0
 STOP = False
+STOP_EVENT = threading.Event()
 
 
 def _on_sig(_s: int, _f: object) -> None:
     global STOP
     STOP = True
+    STOP_EVENT.set()
 
 
 def _write_sysfs(path: Path, value: str) -> bool:
@@ -104,6 +110,155 @@ def _read_sysfs(path: Path) -> str:
         return path.read_text(encoding="utf-8", errors="ignore").strip()
     except Exception:
         return ""
+
+
+class BatteryHistoryLogger:
+    """Zero-overhead event-driven 48h battery history logger for Sailfish Settings -> Battery."""
+
+    MAX_AGE_SEC = 48 * 3600
+    MAX_SAMPLES = 720
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._samples: List[Dict[str, int]] = []
+        self._last_ts: int = 0
+        self._last_cap: int = -1
+        self._last_chg: int = -1
+        self._load_or_seed()
+
+    def _read_live_sample(self) -> Optional[Dict[str, int]]:
+        cap_s = _read_sysfs(BATTERY_SYSFS_DIR / "capacity")
+        if not cap_s:
+            return None
+        try:
+            cap = max(0, min(100, int(cap_s)))
+        except ValueError:
+            return None
+        status = _read_sysfs(BATTERY_SYSFS_DIR / "status").lower()
+        chg = 1 if status in ("charging", "full") else 0
+        cur_s = _read_sysfs(BATTERY_SYSFS_DIR / "current_now")
+        temp_s = _read_sysfs(BATTERY_SYSFS_DIR / "temp")
+        try:
+            cur_ma = int(int(cur_s) / 1000)
+        except (ValueError, TypeError):
+            cur_ma = 0
+        try:
+            temp_dc = int(temp_s)
+        except (ValueError, TypeError):
+            temp_dc = 0
+        return {
+            "ts": int(time.time()),
+            "cap": cap,
+            "chg": chg,
+            "cur": cur_ma,
+            "temp": temp_dc,
+        }
+
+    def _seed_from_mce_journal(self) -> List[Dict[str, int]]:
+        seeded: List[Dict[str, int]] = []
+        try:
+            res = subprocess.run(
+                ["journalctl", "-u", "mce", "--since", "24 hours ago", "-o", "short-unix", "--no-pager"],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                check=False,
+            )
+            if res.returncode != 0 or not res.stdout:
+                return []
+            chg = 0
+            for line in res.stdout.splitlines():
+                m_ts = re.match(r"^(\d+)(?:\.\d+)?\s+", line)
+                if not m_ts:
+                    continue
+                ts = int(m_ts.group(1))
+                if "charger_state:" in line:
+                    if "-> on" in line:
+                        chg = 1
+                    elif "-> off" in line:
+                        chg = 0
+                elif "battery_state:" in line:
+                    if "-> charging" in line or "-> full" in line:
+                        chg = 1
+                    elif "-> discharging" in line:
+                        chg = 0
+                m_lvl = re.search(r"battery_level\s*:\s*\d+\s*->\s*(\d+)", line)
+                if m_lvl:
+                    cap = max(0, min(100, int(m_lvl.group(1))))
+                    seeded.append({"ts": ts, "cap": cap, "chg": chg, "cur": 0, "temp": 0})
+        except Exception:
+            pass
+        return seeded
+
+    def _load_or_seed(self) -> None:
+        loaded: List[Dict[str, int]] = []
+        try:
+            if BATTERY_HISTORY_FILE.is_file():
+                raw = json.loads(BATTERY_HISTORY_FILE.read_text(encoding="utf-8", errors="ignore"))
+                if isinstance(raw, dict) and isinstance(raw.get("samples"), list):
+                    for s in raw["samples"]:
+                        if isinstance(s, dict) and "ts" in s and "cap" in s:
+                            loaded.append({
+                                "ts": int(s["ts"]),
+                                "cap": max(0, min(100, int(s["cap"]))),
+                                "chg": 1 if s.get("chg") else 0,
+                                "cur": int(s.get("cur", 0)),
+                                "temp": int(s.get("temp", 0)),
+                            })
+        except Exception:
+            loaded = []
+
+        if not loaded:
+            loaded = self._seed_from_mce_journal()
+
+        cutoff = int(time.time()) - self.MAX_AGE_SEC
+        loaded = [s for s in loaded if s["ts"] >= cutoff]
+        loaded.sort(key=lambda s: s["ts"])
+        if len(loaded) > self.MAX_SAMPLES:
+            loaded = loaded[-self.MAX_SAMPLES :]
+        self._samples = loaded
+        if loaded:
+            last = loaded[-1]
+            self._last_ts = last["ts"]
+            self._last_cap = last["cap"]
+            self._last_chg = last["chg"]
+
+    def _persist_locked(self) -> None:
+        try:
+            BATTERY_HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = BATTERY_HISTORY_FILE.with_suffix(".tmp")
+            payload = json.dumps({"version": 1, "samples": self._samples}, separators=(",", ":"))
+            tmp.write_text(payload + "\n", encoding="utf-8")
+            os.chmod(tmp, 0o644)
+            tmp.replace(BATTERY_HISTORY_FILE)
+        except OSError:
+            pass
+
+    def record(self, *, force: bool = False, min_interval: int = 900) -> None:
+        sample = self._read_live_sample()
+        if sample is None:
+            return
+        with self._lock:
+            changed = (sample["cap"] != self._last_cap) or (sample["chg"] != self._last_chg)
+            elapsed = sample["ts"] - self._last_ts
+            if not force and not changed and elapsed < min_interval:
+                return
+            if not force and elapsed < 60 and not changed:
+                return
+            cutoff = sample["ts"] - self.MAX_AGE_SEC
+            if self._samples and self._samples[0]["ts"] < cutoff:
+                self._samples = [s for s in self._samples if s["ts"] >= cutoff]
+            # Collapse redundant back-to-back identical timestamps
+            if self._samples and (sample["ts"] - self._samples[-1]["ts"]) < 30:
+                self._samples[-1] = sample
+            else:
+                self._samples.append(sample)
+            if len(self._samples) > self.MAX_SAMPLES:
+                self._samples = self._samples[-self.MAX_SAMPLES :]
+            self._last_ts = sample["ts"]
+            self._last_cap = sample["cap"]
+            self._last_chg = sample["chg"]
+            self._persist_locked()
 
 
 def get_initial_display_status() -> str:
@@ -366,7 +521,9 @@ class PowerGovernor:
         self._lock = threading.Lock()
         self._state = "on"
         self._doze_forced = False
+        self._sensors_restricted = False
         self._doze_timer: Optional[threading.Timer] = None
+        self._sensor_timer: Optional[threading.Timer] = None
         self._proximity_blanked = False
         self.prox_event = threading.Event()
         self._mce = _MceController()
@@ -383,6 +540,7 @@ class PowerGovernor:
 
     def set_proximity_blank(self, active: bool) -> None:
         if active:
+            restore_sensors = False
             with self._lock:
                 if self._proximity_blanked:
                     return
@@ -391,7 +549,13 @@ class PowerGovernor:
                     return
                 self._proximity_blanked = True
                 self._cancel_doze_timer()
+                self._cancel_sensor_timer()
+                if self._sensors_restricted:
+                    self._sensors_restricted = False
+                    restore_sensors = True
                 self.prox_event.set()
+            if restore_sensors:
+                threading.Thread(target=self._set_android_sensors_restricted, args=(False,), daemon=True).start()
             self._mce.keepalive_start()
             self._mce.set_display(False)
             print(
@@ -419,17 +583,72 @@ class PowerGovernor:
             self._doze_timer.cancel()
             self._doze_timer = None
 
+    def _cancel_sensor_timer(self) -> None:
+        if self._sensor_timer is not None:
+            self._sensor_timer.cancel()
+            self._sensor_timer = None
+
     def _run_deviceidle(self, action: str) -> None:
+        if not _lxc_is_running():
+            return
         try:
             subprocess.run(
-                ["waydroid", "shell", "--", "dumpsys", "deviceidle", action],
+                [
+                    "lxc-attach",
+                    "-P",
+                    "/var/lib/waydroid/lxc",
+                    "-n",
+                    "waydroid",
+                    "--",
+                    "/system/bin/dumpsys",
+                    "deviceidle",
+                    action,
+                ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                timeout=6,
+                timeout=5,
                 check=False,
             )
         except Exception:
             pass
+
+    def _set_android_sensors_restricted(self, restricted: bool) -> None:
+        """Pause background Android sensor streaming (FaceDownDetector/DroidGuard/Orientation)
+        while Sailfish display is off so waydroid-sensord & sensorfwd drop to 0% CPU and
+        stop holding sensorfwd_pass_data wakelocks."""
+        if not _lxc_is_running():
+            return
+        args = (
+            ["/system/bin/dumpsys", "sensorservice", "restrict", "com.fp5.appsupport.bridge"]
+            if restricted
+            else ["/system/bin/dumpsys", "sensorservice", "enable"]
+        )
+        try:
+            subprocess.run(
+                [
+                    "lxc-attach",
+                    "-P",
+                    "/var/lib/waydroid/lxc",
+                    "-n",
+                    "waydroid",
+                    "--",
+                    *args,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except Exception:
+            pass
+
+    def _enter_sensor_suspend(self) -> None:
+        with self._lock:
+            if self._state != "off" or self._proximity_blanked or _call_ringing_active() or STOP:
+                return
+            self._sensors_restricted = True
+        self._set_android_sensors_restricted(True)
+        print("[fp5-appsupport-powerd] Screen off >5s: paused Android background sensors (0% sensorfwd drain).", flush=True)
 
     def _enter_doze(self) -> None:
         with self._lock:
@@ -444,6 +663,7 @@ class PowerGovernor:
             display_state = "on"
 
         unforce_needed = False
+        restore_sensors = False
         keep_on_for_call = False
         with self._lock:
             if not force and display_state == self._state:
@@ -451,14 +671,25 @@ class PowerGovernor:
             prev = self._state
             self._state = display_state
             self._cancel_doze_timer()
-            if display_state == "on" and self._doze_forced:
-                self._doze_forced = False
-                unforce_needed = True
+            self._cancel_sensor_timer()
+            if display_state == "on":
+                if self._doze_forced:
+                    self._doze_forced = False
+                    unforce_needed = True
+                if self._sensors_restricted:
+                    self._sensors_restricted = False
+                    restore_sensors = True
             elif display_state == "off":
                 if self._proximity_blanked or _call_ringing_active():
                     # Keep VoIP audio & proximity sensor responsive during ear-blanked/ringing call
                     keep_on_for_call = True
+                    if self._sensors_restricted:
+                        self._sensors_restricted = False
+                        restore_sensors = True
                 else:
+                    self._sensor_timer = threading.Timer(SENSOR_RESTRICT_DELAY_SEC, self._enter_sensor_suspend)
+                    self._sensor_timer.daemon = True
+                    self._sensor_timer.start()
                     self._doze_timer = threading.Timer(DOZE_DELAY_SEC, self._enter_doze)
                     self._doze_timer.daemon = True
                     self._doze_timer.start()
@@ -485,22 +716,24 @@ class PowerGovernor:
             _write_sysfs(CPUSET_ROOT / "cpuset.cpus", "0-6")
             for sub, cpus in DIMMED_CPUSETS.items():
                 _write_sysfs(CPUSET_ROOT / sub / "cpuset.cpus", cpus)
-            _write_sysfs(CPU_ROOT / "cpu.uclamp.max", "60")
+            _write_sysfs(CPU_ROOT / "cpu.uclamp.max", "55")
             _write_sysfs(CPU_ROOT / "cpu.uclamp.min", "0")
-            profile_desc = "dimmed (top-app=0-6, fg/bg=0-3/0-1, uclamp=60%)"
+            profile_desc = "dimmed (top-app=0-6, fg/bg=0-3/0-1, uclamp=55%)"
         else:
             # Shrink child cpusets first so parent shrink to 0-3 never gets EBUSY
             for sub, cpus in OFF_CPUSETS.items():
                 _write_sysfs(CPUSET_ROOT / sub / "cpuset.cpus", cpus)
             _write_sysfs(CPUSET_ROOT / "cpuset.cpus", "0-3")
-            _write_sysfs(CPU_ROOT / "cpu.uclamp.max", "35")
+            _write_sysfs(CPU_ROOT / "cpu.uclamp.max", "20")
             _write_sysfs(CPU_ROOT / "cpu.uclamp.min", "0")
-            profile_desc = "off (LITTLE-only 0-3, bg=0-1, uclamp=35%, deep-doze)"
+            profile_desc = "off (LITTLE-only 0-3, bg=0-1, uclamp=20%, sensors-paused, deep-doze)"
 
         _write_state_file(POWER_STATE_FILE, profile_desc)
         if force or prev != display_state:
             print(f"[fp5-appsupport-powerd] Profile -> {profile_desc}", flush=True)
 
+        if restore_sensors:
+            threading.Thread(target=self._set_android_sensors_restricted, args=(False,), daemon=True).start()
         if unforce_needed:
             threading.Thread(target=self._run_deviceidle, args=("unforce",), daemon=True).start()
         if display_state == "on" and (force or prev != "on"):
@@ -517,11 +750,14 @@ class PowerGovernor:
     def shutdown(self) -> None:
         with self._lock:
             self._cancel_doze_timer()
+            self._cancel_sensor_timer()
             was_doze = self._doze_forced
             self._doze_forced = False
+            was_sensors = self._sensors_restricted
+            self._sensors_restricted = False
             was_prox = self._proximity_blanked
             self._proximity_blanked = False
-            self.prox_event.clear()
+            self.prox_event.set()
         if was_prox:
             self._mce.keepalive_stop()
         if CPUSET_ROOT.is_dir():
@@ -529,19 +765,24 @@ class PowerGovernor:
             for sub in ON_CPUSETS:
                 _write_sysfs(CPUSET_ROOT / sub / "cpuset.cpus", "0-7")
             _write_sysfs(CPU_ROOT / "cpu.uclamp.max", "max")
+        if was_sensors:
+            self._set_android_sensors_restricted(False)
         if was_doze:
             self._run_deviceidle("unforce")
 
 
-def _consistency_loop(gov: PowerGovernor) -> None:
+def _consistency_loop(gov: PowerGovernor, batt_logger: BatteryHistoryLogger) -> None:
     tick = 0
     while not STOP:
-        for _ in range(15):
-            if STOP:
-                return
-            time.sleep(1.0)
-        gov.ensure_cgroup_consistent()
+        if STOP_EVENT.wait(30.0):
+            return
         tick += 1
+        # Periodic 15-minute battery history point (only writes if >= 15 min elapsed)
+        if tick % 30 == 0:
+            batt_logger.record(min_interval=900)
+        if gov.state == "off":
+            continue
+        gov.ensure_cgroup_consistent()
         if tick % 4 == 0 and gov.state == "on":
             _ensure_android_music_unity_gain()
 
@@ -624,13 +865,14 @@ def _android_proximity_loop(gov: PowerGovernor) -> None:
 def _proximity_safety_loop(gov: PowerGovernor) -> None:
     """Renews MCE CPU keepalive and prevents stuck-blanked screen while proximity-blanked."""
     while not STOP:
-        gov.prox_event.wait(timeout=5.0)
+        gov.prox_event.wait()
         if STOP or not gov.proximity_blanked:
             continue
         last_renew = time.monotonic()
         renew_every = 40.0
         while not STOP and gov.proximity_blanked:
-            time.sleep(2.0)
+            if STOP_EVENT.wait(2.0):
+                return
             if not gov.proximity_blanked or STOP:
                 break
             if _query_android_proximity_screen_off() is not True:
@@ -647,11 +889,13 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _on_sig)
 
     gov = PowerGovernor()
+    batt_logger = BatteryHistoryLogger()
+    batt_logger.record(force=True)
     initial = get_initial_display_status()
     print(f"[fp5-appsupport-powerd] Started (initial MCE display={initial}).", flush=True)
     gov.apply(initial, force=True)
 
-    watcher = threading.Thread(target=_consistency_loop, args=(gov,), daemon=True)
+    watcher = threading.Thread(target=_consistency_loop, args=(gov, batt_logger), daemon=True)
     watcher.start()
     prox_watcher = threading.Thread(target=_android_proximity_loop, args=(gov,), daemon=True)
     prox_watcher.start()
@@ -683,6 +927,9 @@ def main() -> int:
                     m = re.search(r"'?(on|dimmed|off)'?", line.split("display_status_ind", 1)[1])
                     if m:
                         gov.apply(m.group(1))
+                        batt_logger.record(min_interval=600)
+                elif "battery_level_ind" in line or "charger_state_ind" in line or "battery_status_ind" in line:
+                    batt_logger.record(force=False, min_interval=30)
         finally:
             if proc.poll() is None:
                 proc.terminate()
