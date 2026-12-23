@@ -11,7 +11,7 @@ Page {
     property bool waydroidAutostart
     property bool ready: false
     property string uiLang: Qt.locale().name.slice(0, 2).toLowerCase()
-    property string serviceStatus: serviceRunning ? tr("statusActive") : tr("statusInactive")
+    property string serviceStatus: serviceRunning ? (containerFrozen ? tr("statusFrozen") : tr("statusActive")) : tr("statusInactive")
     property string serviceName: "waydroid-session.service"
 
     readonly property var i18n: ({
@@ -82,6 +82,49 @@ Page {
         "statusInactive": {
             "pl": "nieaktywna", "de": "inaktiv", "fr": "inactive", "es": "inactiva",
             "it": "inattiva", "cs": "neaktivní", "fi": "pysäytetty", "sv": "inaktiv", "nl": "inactief", "en": "inactive"
+        },
+        "statusFrozen": {
+            "pl": "zamrożona (0% CPU)", "de": "eingefroren (0% CPU)", "fr": "gelée (0% CPU)", "es": "congelada (0% CPU)",
+            "it": "congelata (0% CPU)", "cs": "zmrazená (0% CPU)", "fi": "jäädytetty (0% CPU)", "sv": "fryst (0% CPU)", "nl": "bevroren (0% CPU)", "en": "frozen (0% CPU)"
+        },
+        "freezeTitle": {
+            "pl": "Zamroź kontener Waydroid (0% CPU)",
+            "de": "Waydroid-Container einfrieren (0% CPU)",
+            "fr": "Geler le conteneur Waydroid (0% CPU)",
+            "es": "Congelar contenedor Waydroid (0% CPU)",
+            "it": "Congela contenitore Waydroid (0% CPU)",
+            "cs": "Zmrazit kontejner Waydroid (0% CPU)",
+            "fi": "Jäädytä Waydroid-säiliö (0% CPU)",
+            "sv": "Frys Waydroid-container (0% CPU)",
+            "nl": "Waydroid-container bevriezen (0% CPU)",
+            "en": "Freeze Waydroid container (0% CPU)"
+        },
+        "freezeDesc": {
+            "pl": "Wstrzymuje procesy Androida w tle (grafika, czujniki) do 0% CPU, aby oszczędzać baterię bez zamykania aplikacji w pamięci RAM.",
+            "de": "Pausiert Android-Hintergrundprozesse (Grafik, Sensoren) auf 0% CPU, um Akku zu sparen, ohne Apps aus dem RAM zu schließen.",
+            "fr": "Suspend les processus Android en arrière-plan (graphismes, capteurs) à 0% CPU pour économiser la batterie sans fermer les apps en RAM.",
+            "es": "Suspende los procesos de Android en segundo plano (gráficos, sensores) al 0% CPU para ahorrar batería sin cerrar apps en RAM.",
+            "it": "Sospende i processi Android in background (grafica, sensori) allo 0% CPU per risparmiare batteria senza chiudere le app in RAM.",
+            "cs": "Pozastaví procesy Androidu na pozadí (grafika, senzory) na 0% CPU pro úsporu baterie bez zavření aplikací v RAM.",
+            "fi": "Pysäyttää Androidin taustaprosessit (grafiikka, anturit) 0% CPU:hun akun säästämiseksi sulkematta sovelluksia muistista.",
+            "sv": "Pausar Androids bakgrundsprocesser (grafik, sensorer) till 0% CPU för att spara batteri utan att stänga appar i RAM.",
+            "nl": "Pauzeert Android-achtergrondprocessen (grafisch, sensoren) naar 0% CPU om batterij te besparen zonder apps uit RAM te sluiten.",
+            "en": "Suspends background Android processes (graphics, sensors) to 0% CPU to save battery without closing apps in RAM."
+        },
+        "freezeBusy": {
+            "pl": "Zmiana stanu kontenera Waydroid...", "de": "Ändere Waydroid-Containerstatus...",
+            "fr": "Changement d'état du conteneur Waydroid...", "es": "Cambiando estado del contenedor Waydroid...",
+            "it": "Cambio stato contenitore Waydroid...", "cs": "Změna stavu kontejneru Waydroid...",
+            "fi": "Vaihdetaan Waydroid-säiliön tilaa...", "sv": "Ändrar Waydroid-containerstatus...",
+            "nl": "Status van Waydroid-container wijzigen...", "en": "Updating Waydroid container state..."
+        },
+        "freezeMetricsPrefix": {
+            "pl": "Kontener Androida: ", "de": "Android-Container: ", "fr": "Conteneur Android : ", "es": "Contenedor Android: ",
+            "it": "Contenitore Android: ", "cs": "Kontejner Android: ", "fi": "Android-säiliö: ", "sv": "Android-container: ", "nl": "Android-container: ", "en": "Android container: "
+        },
+        "freezeProcsUnit": {
+            "pl": "proc.", "de": "Proz.", "fr": "proc.", "es": "proc.",
+            "it": "proc.", "cs": "proc.", "fi": "pros.", "sv": "proc.", "nl": "proc.", "en": "procs"
         },
         "startBtn": {
             "pl": "Uruchom usługę", "de": "Dienst starten", "fr": "Démarrer", "es": "Iniciar servicio",
@@ -265,6 +308,29 @@ Page {
     property bool androidMediaControl: true
     property bool appsLoading: false
     property bool appsAvailable: true
+    property bool containerFrozen: false
+    property bool containerActive: false
+    property bool freezeBusy: false
+    property int containerProcs: 0
+    property int containerMemMb: 0
+    property string freezeError: ""
+
+    function applyFreezeStatus(st) {
+        if (!st) return
+        containerFrozen = !!st.frozen
+        containerActive = !!st.running
+        freezeBusy = !!st.busy
+        containerProcs = st.procs ? Number(st.procs) : 0
+        containerMemMb = st.memMb ? Number(st.memMb) : 0
+        freezeError = st.error ? String(st.error) : ""
+    }
+
+    function refreshFreezeStatus() {
+        if (!btBridgeReady || freezeBusy) return
+        fp5Py.call("fp5_bt_settings.get_freeze_status", [], function(st) {
+            root.applyFreezeStatus(st)
+        })
+    }
 
     ListModel {
         id: androidAppsModel
@@ -316,11 +382,15 @@ Page {
             setHandler("btStatusChanged", function(st) {
                 root.applyBtStatus(st)
             })
+            setHandler("freezeStatusChanged", function(st) {
+                root.applyFreezeStatus(st)
+            })
             importModule("fp5_bt_settings", function() {
                 root.btBridgeReady = true
                 call("fp5_bt_settings.get_status", [], function(st) {
                     root.applyBtStatus(st)
                 })
+                root.refreshFreezeStatus()
                 root.loadUserApps()
             })
         }
@@ -460,6 +530,7 @@ Page {
                     root.applyBtStatus(st)
                 })
             }
+            root.refreshFreezeStatus()
         }
     }
 
@@ -531,6 +602,58 @@ Page {
                     text: root.tr("stopBtn")
                     width: (content.width - 2 * Theme.horizontalPageMargin - parent.spacing) / 2
                     onClicked: manager.stopWaydroidUnit()
+                }
+            }
+
+            Item {
+                width: 1
+                height: Theme.paddingMedium
+            }
+
+            TextSwitch {
+                id: freezeSwitch
+                text: root.tr("freezeTitle")
+                description: root.tr("freezeDesc")
+                enabled: root.btBridgeReady && root.containerActive && !root.freezeBusy
+                automaticCheck: false
+                checked: root.containerFrozen
+                onClicked: {
+                    root.freezeBusy = true
+                    fp5Py.call("fp5_bt_settings.set_container_frozen", [!checked], function() {})
+                }
+            }
+
+            Row {
+                visible: root.btBridgeReady && (root.containerActive || root.freezeBusy || root.freezeError.length > 0)
+                x: Theme.horizontalPageMargin
+                width: parent.width - 2 * Theme.horizontalPageMargin
+                spacing: Theme.paddingMedium
+
+                BusyIndicator {
+                    size: BusyIndicatorSize.ExtraSmall
+                    running: root.freezeBusy
+                    visible: root.freezeBusy
+                    anchors.verticalCenter: parent.verticalCenter
+                }
+
+                Label {
+                    width: parent.width - (root.freezeBusy ? Theme.iconSizeExtraSmall + Theme.paddingMedium : 0)
+                    wrapMode: Text.Wrap
+                    font.pixelSize: Theme.fontSizeExtraSmall
+                    color: root.freezeError.length > 0 ? Theme.errorColor : Theme.secondaryHighlightColor
+                    text: {
+                        if (root.freezeBusy) return root.tr("freezeBusy")
+                        if (root.freezeError.length > 0) return root.freezeError
+                        var stateStr = root.containerFrozen ? root.tr("statusFrozen") : root.tr("statusActive")
+                        var details = ""
+                        if (root.containerProcs > 0) {
+                            details = " • " + root.containerProcs + " " + root.tr("freezeProcsUnit")
+                            if (root.containerMemMb > 0) {
+                                details += " • " + root.containerMemMb + " MB"
+                            }
+                        }
+                        return root.tr("freezeMetricsPrefix") + stateStr + details
+                    }
                 }
             }
 
